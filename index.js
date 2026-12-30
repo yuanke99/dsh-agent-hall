@@ -24,6 +24,7 @@ export const inject = ['tools', 'subagents', 'agents', 'webServer', 'systemPromp
 
 const TERMINAL_TOOLS = new Set([
   'pwsh', 'bash', 'shell', 'exec', 'cmd', 'powershell',
+  'python', 'python3', 'node', 'ipython', 'code_interpreter',
   'terminal_open', 'terminal_read', 'terminal_send', 'terminal_signal', 'terminal_close', 'terminal_list',
   'cua_run_code', 'run_code', 'execute_code', 'run_script', 'exec_command',
 ]);
@@ -31,11 +32,10 @@ const WRITE_TOOLS = new Set(['edit', 'write', 'apply_patch', 'str_replace_editor
 const AGENT_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const RESERVED_SEAT_NAMES = new Set(['lead', 'boss']);
 const SELF_TOOLS = new Set([
-  'hall_say', 'hall_inbox', 'hall_roster', 'hall_permit_revoke',
-  'hall_config', 'hall_join', 'hall_assign', 'hall_inspect',
+  'hall_say', 'hall_inbox', 'hall_roster', 'hall_config', 'hall_join', 'hall_assign', 'hall_inspect',
 ]);
 const READ_ONLY_TOOL_NAMES = new Set([
-  'read', 'glob', 'grep', 'list', 'ls', 'web_search', 'web_fetch',
+  'read', 'glob', 'grep', 'web_search', 'web_fetch',
   'mem_read', 'wiki_list', 'wiki_get', 'wiki_search', 'todo_read',
   'list_agents', 'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource',
   'job_list', 'job_output', 'get_goal', 'cordis_inspect',
@@ -44,20 +44,27 @@ const WRITE_TOOL_NAME_RE = /(?:^|_)(?:write|edit|patch|replace|create|delete|rem
 const TERMINAL_TOOL_NAME_RE = /(?:^|_)(?:execute|run|exec)(?:_|$|:|\.)/i;
 const MUTATION_WORDS_RE = /write|edit|patch|replace|create|delete|remove|move|rename|save|upload|update|put|post|set|commit|apply|push|exec|run|mkdir|touch|chmod|insert|append|merge|publish|install|deploy|cancel|kill|stop/i;
 const READ_TOOL_NAME_RE = /(?:^|_)(?:read|get|list|search|query|fetch|describe|inspect|find|glob|grep|stat|lookup)(?:_|$|:|\.)/i;
-const SPEAKER_ROLES = new Set(['owner', 'reviewer', 'lead', 'admin']);
-const VALID_ROLES = new Set(['user', 'lead', 'admin', 'reviewer', 'owner', 'system']);
+const SPEAKER_ROLES = new Set(['owner', 'lead']);
+const VALID_ROLES = new Set(['user', 'lead', 'owner', 'system']);
 const STR_ARR = { type: 'array', items: { type: 'string' } };
 const HISTORY_TAIL = 200;
 const LOG_KEEP = 5000;
 // Built-in transient recovery policy for hall members (plugin-owned, ZERO profile/host config required).
-const HALL_TRANSIENT_CODES = new Set(['SERVER', 'RATE_LIMIT', 'TIMEOUT', 'TRANSPORT', 'PI_AI_ERROR', 'EMPTY_RESPONSE']);
+// INVALID_TOOL_ARGUMENTS = model emitted malformed tool-call JSON (e.g. corrupted DSML tag inside an argument);
+// host llm-retry normal mode never retries it, which would otherwise kill a hall member's turn immediately.
+// Retry it in-place via agent/request-finish (bounded by HALL_FALLBACK_MAX_RETRIES). HTTP 400 INVALID_REQUEST
+// (malformed request schema/params) remains non-retryable.
+const HALL_TRANSIENT_CODES = new Set([
+  'SERVER', 'RATE_LIMIT', 'TIMEOUT', 'TRANSPORT', 'PI_AI_ERROR', 'EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS',
+]);
 const HALL_FALLBACK_MAX_RETRIES = 8;
-const HALL_FALLBACK_MAX_RETRY_AFTER_MS = 120000;
+// Fixed retry wait (ms): user-mandated 5s (never wait on huge upstream Retry-After like 20+ hours).
+const HALL_RETRY_DELAY_MS = 5000;
 const HALL_FALLBACK_RETRY_POLICY_KEY = 'agent-hall:transient-recovery-v1';
 const MAX_TEXT = 20000;
 
 /**
- * Permission templates — four well-defined roles.
+ * Permission templates — three well-defined roles (boss / leader / member).
  * Mapping between message `fromRole` and template name lives in ONE place
  * (`templateOfRole`) so callers never maintain two vocabularies by hand.
  */
@@ -68,44 +75,50 @@ const TEMPLATES = {
   },
   leader: {
     key: 'leader', fromRole: 'lead', label: 'leader（负责人）',
-    summary: '大厅归属根会话（rootId）。负责开启本厅、按模板分配成员/管理员/审查席位、下达优先级 1 指令；只能管理自己归属的厅。',
-  },
-  admin: {
-    key: 'admin', fromRole: 'admin', label: '管理员（协调与巡检）',
-    summary: '帮 boss/leader 管理、通知、催办、用 hall_inspect 检查成员异常；严禁一切非只读工具调用（守卫硬拦截），不写代码、不签发通行证。',
+    summary: '大厅归属根会话（rootId）。负责开启本厅、分配普通成员席位、拍板方案与协调任务；只有 leader 能发全员广播；只能管理自己归属的厅。',
   },
   member: {
     key: 'member', fromRole: 'owner', label: '普通成员（执行者）',
-    summary: '执行具体任务并回执；受本厅写域 files、落码闸、优先级锁与终端规则约束；reviewer 席位为普通成员中的审查，可签发落码通行证。',
+    summary: '按分配的职责执行具体任务，按需与相关成员定向交流回复；禁止发全员广播（只能发给指定成员），受本厅职责写域 files 与终端规则约束。成员异常退出/超长截断由内置纯代码机器人自动提醒 leader。',
   },
 };
 
 function templateOfRole(fromRole) {
   if (fromRole === 'user') return 'boss';
   if (fromRole === 'lead') return 'leader';
-  if (fromRole === 'admin') return 'admin';
   return 'member';
 }
 
 const COMMON_RULES = `
 [交流大厅 · 通用使用说明]
-1. 本项目的交流大厅已由 leader 或 boss 开启。用 hall_say 发言：to="*" 发给本厅全员；to="<成员名>" 定向发给某人；回复必须带 reply_to=<消息编号>。回执消息末尾的 [回复方式：...] / [落码通行证...] 是系统操作提示，不要复制进你的 message 正文。
-2. 角色与权限模板（固定四种）：
-   - 【boss】老板（最高依据，只能在面板发话）；
-   - 【leader】负责人（席位名 lead，本厅归属根会话，负责开启大厅、分配席位与模板、拆解任务）；
-   - 【管理员 admin】只负责帮 boss/leader 管理、通知、催办、用 hall_inspect 检查成员异常，严禁写文件和使用终端，也不执行其他非只读工具；管理员发言不是 boss/leader 硬锁，但请礼貌回复其协调问题；
-   - 【普通成员】普通执行者（reviewer 审查席位可签发落码通行证），按分配的席位职责干活。
-3. 工具约定：hall_inbox 读记录、hall_roster 看名单、hall_join 报到、hall_say 发言回执。leader 可用 hall_assign 安排成员（role:"owner"/"reviewer"/"admin" 或 template:"member"/"admin"）、用 hall_config 开关本厅。
+1. 本项目的交流大厅已由 leader 或 boss 开启。这里是团队协作聊天室，所有大厅工具均按标准 JSON 对象传参（键名双引号，不使用 key=value 格式）。成员定向发言示例：{"hall":"hall-id","to":"对方成员名","kind":"chat","message":"内容"}（只有 leader 可发全员广播，普通成员禁止 to 传 "*" 或省略 to）。回复时 to 填对方名字（谁跟你说话回给谁，不必发给 lead），可同时带 reply_to 标明回应的消息编号整数。投递消息末尾的参考提示不要复制进你的 message 正文。
+2. 角色（三种人，无管理员/审查员）：
+   - 【boss】老板（最高依据，在面板发话）；
+   - 【leader】负责人（席位名 lead，本厅归属根会话，负责开启大厅、分配普通成员席位、拍板方案与协调任务；只有 leader 能向全员发广播）；
+   - 【普通成员】按分配的席位职责和 files 写域干活，与相关成员点对点定向沟通，禁止发全员广播。成员异常报错退出或超长截断时，大厅内置机器人会自动发消息提醒 leader，不需要专门的管理员成员。
+3. 聊天与回话自由：不强制回执，没有回执锁；任何消息都可以直接干自己的工作，不必先回一句话再动手。hall_inbox 读记录、hall_roster 看名单、hall_join 报到、hall_say 定向发言。leader 可用 hall_assign 安排席位（如 {"seats":[{"name":"成员名","role":"owner","files":["src/a.java"]}]}，role 固定为 "owner"）、用 hall_config 开关本厅（如 {"hall":"大厅ID","enabled":true}）。
 `.trim();
 
 const PRIORITY_RULES = `
 [交流大厅 · 消息优先级与回执规则]
-1. 优先级顺序：【boss】>【leader】>【审查 reviewer / 管理员 admin / 其他成员】> 你自己的计划清单。
-2. 收到【boss】或【leader】的指令，先暂停自己计划里的其他改动，立即执行；完成后必须在本厅用 hall_say(hall="<该厅ID>", to="lead", reply_to=消息编号, kind="report", message="执行结果") 回执。回执落盘前优先级锁不会解除。
-3. 其他未回消息（含管理员协调提问）请用 hall_say(reply_to=编号) 逐条回复；纯“收到/明白”客套不反复互回。
+1. 消息参考顺序：【boss】>【leader】>【其他成员】，具体安排以你的任务与当前上下文为准。
+2. 收到【boss】或【leader】的明确指令，优先执行；做完后是否汇报、汇报给谁按沟通需要决定（向 leader 汇报结果可用 {"hall":"hall-id","to":"lead","reply_to":12,"kind":"report","message":"执行结果"}）。不强制回执，系统不会因未回执锁定你的任何工具。
+3. 其他成员向你提问或与你对齐接口时，按需用 hall_say 回给对方（to 填对方名字，reply_to 填对方消息编号整数，例如 {"hall":"hall-id","to":"对方成员名","reply_to":12,"message":"你的回答"}）；纯“收到/明白”客套无需互回，禁止给全员发广播。
 `.trim();
 
 const sig = () => new AbortController().signal;
+
+/** Format an error with its `cause` chain so host-wrapped errors (e.g. `subagent prompt failed`) expose the root cause. */
+function formatDeliveryError(err) {
+  const parts = [];
+  let cur = err;
+  for (let depth = 0; cur && depth < 5; depth++) {
+    const msg = String(cur.message || cur).trim();
+    if (msg && !parts.includes(msg)) parts.push(msg);
+    cur = cur.cause;
+  }
+  return parts.join('（原因: ') + (parts.length > 1 ? '）'.repeat(parts.length - 1) : '');
+}
 
 function norm(p) {
   return String(p || '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
@@ -289,12 +302,49 @@ function makeTool(options) {
     parameters: publishedSchema,
     ...(output ? { output } : {}),
     async execute(args, exec) {
-      const input = args === undefined ? {} : args;
+      const input = sanitizeHallToolArgs(toolName, args === undefined ? {} : args, parameters);
       if (input === null || typeof input !== 'object' || Array.isArray(input)) throw new Error('工具参数必须是对象');
       validateToolValue(input, publishedSchema, '参数');
       return execute(input, exec);
     },
   };
+}
+
+/**
+ * Clean DSML tag residue accidentally merged into parameter keys by an upstream DSML→JSON converter
+ * (e.g. {"hall-c87bd077</｜DSML｜parameter>\n<｜DSML｜parameter name=": "report", "message": "..."}).
+ * Pure function: only rewrites objects for hall_* tools when a key contains DSML marker residue;
+ * extracts the `hall` value from before the tag, maps the swallowed next value (`kind`/`limit`) back
+ * to its declared parameter, and drops the garbage key. Normal arguments are returned untouched.
+ */
+function sanitizeHallToolArgs(toolName, args, schemaProps) {
+  if (!String(toolName).startsWith('hall_')) return args;
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) return args;
+  const dirtyKeys = Object.keys(args).filter((k) => k.includes('DSML') || k.includes('</｜'));
+  if (dirtyKeys.length === 0) return args;
+
+  const out = { ...args };
+  for (const dk of dirtyKeys) {
+    const val = out[dk];
+    delete out[dk];
+    // 1. Extract clean prefix before tag marker (e.g. `hall-c87bd077</｜DSML｜...` -> `hall-c87bd077`)
+    const prefix = dk.split(/<\/|<｜/)[0].trim();
+    // Also handle case where model wrote `<...DSML...parameter name="hall"` style fragment: hall value is the clean prefix
+    if (out.hall === undefined && prefix && prefix.length <= 120 && !/[\r\n"':=<>]/.test(prefix)) {
+      out.hall = prefix;
+    }
+    // 2. Recover the swallowed next parameter value (`val`) for the declared slot that is still missing.
+    //    Observed deterministic slot mapping: hall_say -> `kind` (enum string), hall_inbox -> `limit` (integer).
+    if (val !== undefined) {
+      const candidates = [];
+      if (typeof val === 'string' && Array.isArray(schemaProps.kind?.enum) && schemaProps.kind.enum.includes(val)) candidates.push('kind');
+      if (typeof val === 'number' && Number.isInteger(val) && val > 0 && schemaProps.limit && schemaProps.limit.type === 'integer') candidates.push('limit');
+      for (const targetKey of candidates) {
+        if (out[targetKey] === undefined) { out[targetKey] = val; break; }
+      }
+    }
+  }
+  return out;
 }
 
 function objOut(props, required, render) {
@@ -376,23 +426,17 @@ export function apply(ctx, config = {}) {
       identityFile: path.join(hallDir, 'identity.json'),
       messages: [],
       nextSeq: 1,
-      permitCounter: 0,
       appended: 0,
       _ruleCache: undefined,
       assignments: new Map(), // normSeatName -> { name, role, duty, files }
       seatClearedBefore: {}, // normSeatName -> max cleared seq (persisted)
-      permits: new Map(),
       outstanding: new Map(), // derived cache ONLY, always recomputed by rebuildOutstanding(room)
       subscribers: new Set(), // room SSE sinks
-      gateEnabled: config.gateEnabled === true,
       denyMemberTerminal: config.denyMemberTerminal === true,
-      msgBeforeCode: config.msgBeforeCode === true,
       enforceScopes: config.enforceScopes === true,
-      gatedPrefixes: Array.isArray(config.gatedPrefixes) ? [...config.gatedPrefixes] : [],
       ruleFile: config.ruleFile || '',
       rulesText: config.rulesText || '',
       settingsDamaged: false,
-      permitsDamaged: false,
     };
   }
 
@@ -405,38 +449,22 @@ export function apply(ctx, config = {}) {
     r.identityFile = path.join(expectedHallDir, 'identity.json');
     fs.mkdirSync(expectedHallDir, { recursive: true });
     if (!(r.assignments instanceof Map)) r.assignments = new Map();
-    if (!(r.permits instanceof Map)) r.permits = new Map();
     if (!(r.outstanding instanceof Map)) r.outstanding = new Map();
     if (!(r.subscribers instanceof Set)) r.subscribers = new Set();
     if (!r.seatClearedBefore || typeof r.seatClearedBefore !== 'object' || Array.isArray(r.seatClearedBefore)) r.seatClearedBefore = {};
     if (!Array.isArray(r.messages)) r.messages = [];
-    if (!Array.isArray(r.gatedPrefixes)) r.gatedPrefixes = [];
     if (!Number.isInteger(r.nextSeq) || r.nextSeq < 1) r.nextSeq = 1;
-    if (!Number.isInteger(r.permitCounter)) r.permitCounter = 0;
     if (typeof r.enabled !== 'boolean') r.enabled = false;
     // Drop legacy fields left on room objects from previous HMR versions.
     delete r.agents;
     delete r.msgQueues;
     delete r.pendingByName;
-    delete r.reviewerName; // derived from `assignments` via reviewerNameOf — never stored on `room`
-  }
-
-  /** Single source of truth for current reviewer seat name: derived from `assignments` (`role === 'reviewer'`). */
-  function reviewerNameOf(assignments) {
-    const map = assignments instanceof Map ? assignments : new Map();
-    for (const seat of map.values()) if (seat?.role === 'reviewer') return seat.name;
-    return '';
-  }
-
-  /** Keep at most one reviewer in `assignments` (extra reviewers demoted to `owner`). */
-  function normalizeReviewerSeat(assignments) {
-    let seen = false;
-    for (const [k, seat] of assignments) {
-      if (seat.role === 'reviewer') {
-        if (seen) assignments.set(k, serializeSeat({ ...seat, role: 'owner' }));
-        seen = true;
-      }
-    }
+    delete r.msgBeforeCode; // receipt locks removed: chatroom members reply freely, never gated on replies
+    delete r.permits;
+    delete r.permitCounter;
+    delete r.permitsDamaged;
+    delete r.gateEnabled;
+    delete r.gatedPrefixes;
   }
 
   function readIdentityFile(hallDir, fallbackId) {
@@ -451,12 +479,11 @@ export function apply(ctx, config = {}) {
 
   /** Clean seat object persisted to settings.json (never stores derived `template`). */
   function serializeSeat(s) {
-    const role = s.role === 'reviewer' ? 'reviewer' : (s.role === 'admin' ? 'admin' : 'owner');
     return {
       name: s.name,
-      role,
+      role: 'owner',
       duty: typeof s.duty === 'string' ? s.duty : '',
-      files: role === 'admin' ? [] : (Array.isArray(s.files) ? [...s.files] : []),
+      files: Array.isArray(s.files) ? [...s.files] : [],
     };
   }
 
@@ -468,18 +495,13 @@ export function apply(ctx, config = {}) {
       rootId: draft.rootId || undefined,
       standalone: room.standalone === true ? true : undefined,
       dir: draft.dir,
-      customName: room.standalone ? draft.title : undefined,
-      gateEnabled: draft.gateEnabled,
+      customName: draft.title,
       denyMemberTerminal: draft.denyMemberTerminal,
-      msgBeforeCode: draft.msgBeforeCode,
       enforceScopes: draft.enforceScopes,
-      gatedPrefixes: draft.gatedPrefixes,
       ruleFile: draft.ruleFile,
       rulesText: draft.rulesText,
       seatClearedBefore: draft.seatClearedBefore || {},
       assignments: [...draft.assignments.values()].map(serializeSeat),
-      permitCounter: draft.permitCounter,
-      permits: [...draft.permits.values()],
     }, null, 2);
   }
 
@@ -488,11 +510,8 @@ export function apply(ctx, config = {}) {
     return {
       enabled: room.enabled === true,
       dir: room.dir,
-      gateEnabled: room.gateEnabled,
       denyMemberTerminal: room.denyMemberTerminal,
-      msgBeforeCode: room.msgBeforeCode,
       enforceScopes: room.enforceScopes,
-      gatedPrefixes: [...room.gatedPrefixes],
       ruleFile: room.ruleFile,
       rulesText: room.rulesText,
       rootId: room.rootId || null,
@@ -500,31 +519,23 @@ export function apply(ctx, config = {}) {
       seatClearedBefore: { ...(room.seatClearedBefore || {}) },
       assignments: new Map([...room.assignments.entries()].map(([k, v]) => [k, serializeSeat(v)])),
       settingsDamaged: room.settingsDamaged,
-      permitsDamaged: room.permitsDamaged,
-      permitCounter: room.permitCounter,
-      permits: new Map([...room.permits.entries()].map(([k, v]) => [k, {
-        ...v,
-        files: Array.isArray(v.files) ? [...v.files] : [],
-        owners: Array.isArray(v.owners) ? [...v.owners] : [],
-      }])),
     };
   }
 
   function applyRoomDraft(room, draft) {
     Object.assign(room, {
       enabled: draft.enabled, dir: draft.dir, rootId: draft.rootId, title: draft.title,
-      gateEnabled: draft.gateEnabled, denyMemberTerminal: draft.denyMemberTerminal,
-      msgBeforeCode: draft.msgBeforeCode, enforceScopes: draft.enforceScopes,
-      gatedPrefixes: draft.gatedPrefixes, ruleFile: draft.ruleFile, rulesText: draft.rulesText,
+      denyMemberTerminal: draft.denyMemberTerminal,
+      enforceScopes: draft.enforceScopes,
+      ruleFile: draft.ruleFile, rulesText: draft.rulesText,
       seatClearedBefore: draft.seatClearedBefore, assignments: draft.assignments,
-      settingsDamaged: draft.settingsDamaged, permitsDamaged: draft.permitsDamaged,
-      permitCounter: draft.permitCounter, permits: draft.permits,
+      settingsDamaged: draft.settingsDamaged,
     });
     rebuildOutstanding(room);
   }
 
   /**
-   * THE single room-settings transaction (also covers permits & bindings when passed via options).
+   * THE single room-settings transaction (also covers bindings when passed via options).
    *
    * Model: DRAFT FIRST -> PERSIST -> SWAP IN MEMORY.
    * - `mutate(draft)` (and optional `mutateBindings(draftBindingsMap)`) run ONLY on isolated deep clones.
@@ -547,10 +558,10 @@ export function apply(ctx, config = {}) {
     if (draftBindings) mutateBindings(draftBindings);
     enforceRoomInvariants(room, draft);
 
-    // 2. Persist authoritative settings.json (config + permits) BEFORE touching live memory.
+    // 2. Persist authoritative settings.json BEFORE touching live memory.
     //    Zero memory mutation until all writes succeed.
     if (draft.settingsDamaged) {
-      throw new Error(`settings.json 损坏，拒绝覆盖：${room.settingsFile}（请用 hall_config({ hall: "${room.id}", reset: true, enabled: true }) 显式重置修复）`);
+      throw new Error(`settings.json 损坏，拒绝覆盖：${room.settingsFile}（请调用 hall_config，参数 JSON：{"hall":"${room.id}","reset":true,"enabled":true}）`);
     }
     const bindingsBeforeText = draftBindings && fs.existsSync(BINDINGS_FILE) ? fs.readFileSync(BINDINGS_FILE, 'utf8') : null;
     const bindingsChanged = draftBindings && !(draftBindings.size === bindings.size &&
@@ -584,7 +595,6 @@ export function apply(ctx, config = {}) {
     }
     pushEvent(room, 'roster', rosterOf(room));
     pushEvent(room, 'meta', metaOf(room));
-    pushEvent(room, 'permits', listPermits(room));
     if (!quiet) notifyGlobalRoomsChangedFor(room);
     // Non-authoritative disaster-recovery backup (rootId/title for standalone rooms if settings.json ever
     // gets corrupted): written AFTER settings.json has already succeeded; failure only logs a warning.
@@ -597,16 +607,9 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  /** Enforce cross-field invariants on a settings draft (unique reviewer, dir required to enable, dir-change permit revocation). */
-  function enforceRoomInvariants(priorRoom, draft) {
-    normalizeReviewerSeat(draft.assignments);
+  /** Enforce cross-field invariants on a settings draft (dir required to enable). */
+  function enforceRoomInvariants(_priorRoom, draft) {
     if (!draft.dir) draft.enabled = false;
-    if (priorRoom && draft.dir !== priorRoom.dir) {
-      for (const p of draft.permits.values()) {
-        if (!p.revoked) { p.revoked = true; p.revokedReason = '大厅目录已变更，原通行证作废'; }
-      }
-      draft.permitsDamaged = false;
-    }
   }
 
   /**
@@ -633,8 +636,6 @@ export function apply(ctx, config = {}) {
       text: String(m.text ?? ''),
       toNames: Array.isArray(m.toNames) ? [...new Set(m.toNames.map((n) => ownerKey(n)).filter(Boolean))] : null,
     };
-    if (m.permitId) out.permitId = m.permitId;
-    if (m.decision) out.decision = m.decision;
     if (Number.isInteger(m.replyTo) && m.replyTo > 0) out.replyTo = m.replyTo;
     return out;
   }
@@ -657,13 +658,45 @@ export function apply(ctx, config = {}) {
     return [...names].filter(Boolean);
   }
 
+  /** Pure normalization of one raw log record into a canonical message (zero IO side effects). */
+  function canonicalizeLogRecord(rawM, fallbackHallId, assignmentsMap, speakerNames) {
+    const m = { ...rawM };
+    let dirty = false;
+    if (m.fromRole === undefined || m.fromRole === null) { m.fromRole = m.kind === 'user' ? 'user' : (m.kind === 'system' ? 'system' : (m.kind === 'lead-order' || m.from === 'leader' ? 'lead' : 'owner')); dirty = true; }
+    if (m.fromRole === 'lead' && m.from === 'leader') { m.from = 'lead'; dirty = true; }
+    if (m.from === 'lead(成员)') { m.from = 'leader'; if (m.fromRole !== 'lead') m.fromRole = 'owner'; dirty = true; }
+    if (m.kind === 'lead-order') { m.kind = 'chat'; dirty = true; }
+    if (m.kind === 'verdict') { m.kind = 'chat'; dirty = true; }
+    if (m.fromRole === 'reviewer') { m.fromRole = 'owner'; dirty = true; }
+    if (m.fromRole === 'admin' && m.kind !== 'system') { m.fromRole = 'owner'; dirty = true; }
+    if (m.permitId !== undefined) { delete m.permitId; dirty = true; }
+    if (m.decision !== undefined) { delete m.decision; dirty = true; }
+    if (m.to && String(m.to).includes('lead(成员)')) {
+      m.to = String(m.to).split(',').map((p) => legacySeatName(p)).filter(Boolean).join(',') || '*';
+      dirty = true;
+    }
+    const msg = canonicalMessage(m, fallbackHallId);
+    if (!Array.isArray(msg.toNames)) {
+      dirty = true;
+      msg.toNames = deriveCanonicalToNames(msg, assignmentsMap, speakerNames);
+    }
+    return { msg, dirty };
+  }
+
   /** Re-bake temporary `toNames` derived during `settingsDamaged` once settings are healthy again. */
   function rebakeProvisionalToNames(room) {
+    const hasSeats = Boolean(room.assignments && room.assignments.size > 0);
+    // Never narrow legacy `to:'*'` broadcasts to ['lead'] when `assignments` is still empty (e.g. immediately after
+    // `reset: true` before `hall_assign` re-adds seats). Directed `to` rows are always re-baked precisely; broadcasts
+    // keep their wide provisional speaker set until authoritative seats exist.
+    const speakerNames = new Set(['lead']);
+    for (const m of room.messages) if (m.fromRole === 'owner') speakerNames.add(ownerKey(m.from === 'lead(成员)' ? 'leader' : m.from));
     let changed = false;
     for (const m of room.messages) {
-      if (m._toNamesProvisional) {
-        m.toNames = deriveCanonicalToNames(m, room.assignments, null);
-        delete m._toNamesProvisional;
+      if (m._toNamesProvisional || !Array.isArray(m.toNames)) {
+        if (!hasSeats && m.to === '*') m.toNames = [...new Set(['lead', ...deriveCanonicalToNames(m, null, speakerNames)])];
+        else m.toNames = deriveCanonicalToNames(m, room.assignments, null);
+        if (m._toNamesProvisional) delete m._toNamesProvisional;
         changed = true;
       }
     }
@@ -682,7 +715,6 @@ export function apply(ctx, config = {}) {
     let nextSeatClearedBefore = {};
     let nextAssignments = new Map();
     let settingsDamagedNext = false;
-    let permitCounter = room.permitCounter;
 
     const settingsExists = fs.existsSync(room.settingsFile);
     const sObj = settingsExists ? readJsonSafe(room.settingsFile, null) : null;
@@ -708,17 +740,11 @@ export function apply(ctx, config = {}) {
           // Standalone hall with healthy settings.json explicitly omitting rootId = deliberately unowned.
           next.rootId = null;
         }
-        if (room.standalone && typeof s.customName === 'string' && s.customName.trim()) {
+        if (typeof s.customName === 'string' && s.customName.trim()) {
           next.title = s.customName;
         }
-        next.gateEnabled = s.gateEnabled === true;
         next.denyMemberTerminal = s.denyMemberTerminal === true;
-        next.msgBeforeCode = s.msgBeforeCode === true;
         next.enforceScopes = s.enforceScopes === true;
-        next.gatedPrefixes = (Array.isArray(s.gatedPrefixes) ? s.gatedPrefixes : []).map((g) => {
-          const raw = String(g || '').trim();
-          return raw === '.' || raw === './' ? '.' : raw;
-        }).filter(Boolean);
         next.ruleFile = typeof s.ruleFile === 'string' ? s.ruleFile : '';
         next.rulesText = typeof s.rulesText === 'string' ? s.rulesText : '';
         if (s.seatClearedBefore && typeof s.seatClearedBefore === 'object' && !Array.isArray(s.seatClearedBefore)) {
@@ -726,10 +752,11 @@ export function apply(ctx, config = {}) {
             if (Number.isInteger(v) && v > 0) nextSeatClearedBefore[ownerKey(k)] = v;
           }
         }
-        if (Number.isInteger(s.permitCounter)) permitCounter = Math.max(permitCounter, s.permitCounter);
         const collected = new Map();
         for (const a of (Array.isArray(s.assignments) ? s.assignments : [])) {
           if (!a || typeof a.name !== 'string' || !a.name) continue;
+          // Retired role: legacy `admin` seats are dropped (replaced by the built-in non-LLM status robot).
+          if (a.role === 'admin') continue;
           const cleanFiles = [];
           for (const f of (Array.isArray(a.files) ? a.files : [])) {
             const rawF = String(f).trim().replace(/\\/g, '/');
@@ -744,22 +771,12 @@ export function apply(ctx, config = {}) {
               ctx.logger.warn(`[agent-hall] 跳过席位 ${a.name} 越出大厅目录的 files 条目：${rawF}`);
             }
           }
-          const role = a.role === 'reviewer' || a.role === 'admin' ? a.role : 'owner';
           collected.set(norm(a.name), {
-            name: a.name, role,
+            name: a.name, role: 'owner',
             duty: typeof a.duty === 'string' ? a.duty : '',
-            files: role === 'admin' ? [] : cleanFiles,
+            files: cleanFiles,
           });
         }
-        // One-time legacy migration: if older settings carried `reviewerName` instead of seat `role:'reviewer'`,
-        // promote that named seat into `role:'reviewer'` ONCE here. After that, `assignments` is the ONLY truth.
-        if (typeof s.reviewerName === 'string' && s.reviewerName.trim()) {
-          const legacySeat = collected.get(norm(s.reviewerName));
-          if (legacySeat && legacySeat.role !== 'admin' && !reviewerNameOf(collected)) {
-            legacySeat.role = 'reviewer';
-          }
-        }
-        normalizeReviewerSeat(collected);
         nextAssignments = collected;
       }
     }
@@ -774,40 +791,6 @@ export function apply(ctx, config = {}) {
     } else if (settingsDamagedNext && !next.rootId) {
       const identity = readIdentityFile(room.hallDir, room.id);
       if (identity?.rootId) next.rootId = identity.rootId;
-    }
-
-    // Permits authority lives in `settings.json` (`s.permits` / `s.permitCounter`).
-    // Legacy standalone `permits.json` is read ONLY when settings.json has no `permits` array yet.
-    const pf = path.join(room.hallDir, 'permits.json');
-    let nextPermits = new Map();
-    let nextPermitsDamaged = false;
-    if (sObj && Array.isArray(sObj.permits)) {
-      for (const item of sObj.permits) {
-        if (item && typeof item === 'object' && typeof item.id === 'string' && item.id) {
-          nextPermits.set(item.id, item);
-          const m = /^P-(\d+)$/.exec(item.id);
-          if (m) permitCounter = Math.max(permitCounter, Number(m[1]));
-        }
-      }
-    } else if (fs.existsSync(pf)) {
-      const p = readJsonSafe(pf, null);
-      const itemsValid = p && typeof p === 'object' && !Array.isArray(p) && Array.isArray(p.items)
-        && p.items.every((it) => it && typeof it === 'object' && typeof it.id === 'string' && it.id
-          && Array.isArray(it.files) && it.files.every((x) => typeof x === 'string')
-          && Array.isArray(it.owners) && it.owners.every((x) => typeof x === 'string')
-          && typeof it.expiresAt === 'number' && Number.isFinite(it.expiresAt)
-          && typeof it.revoked === 'boolean');
-      if (!itemsValid) {
-        if (!room.permitsDamaged) quarantineFile(pf);
-        nextPermitsDamaged = true;
-      } else {
-        if (Number.isInteger(p.permitCounter)) permitCounter = Math.max(permitCounter, p.permitCounter);
-        for (const item of p.items) {
-          nextPermits.set(item.id, item);
-          const m = /^P-(\d+)$/.exec(item.id);
-          if (m) permitCounter = Math.max(permitCounter, Number(m[1]));
-        }
-      }
     }
 
     // Read raw log, sort & dedupe by seq, then ONE-TIME canonicalize legacy records.
@@ -831,33 +814,17 @@ export function apply(ctx, config = {}) {
     for (const r of rawRecords) {
       // One-time legacy migration only (rewritten back to canonical log once settings are healthy).
       const role = r.fromRole || (r.kind === 'user' ? 'user' : (r.kind === 'system' ? 'system' : (r.kind === 'lead-order' ? 'lead' : 'owner')));
-      if (role === 'owner' || role === 'reviewer' || role === 'admin') speakerNames.add(ownerKey(lastSeg(r.from === 'lead(成员)' ? 'leader' : r.from)));
+      if (role === 'owner') speakerNames.add(ownerKey(lastSeg(r.from === 'lead(成员)' ? 'leader' : r.from)));
     }
     for (const rawM of rawRecords) {
       if (seenSeqs.has(rawM.seq)) { legacyDirty = true; continue; }
       seenSeqs.add(rawM.seq);
-      const m = { ...rawM };
-      // Normalize legacy log encodings here; `canonicalMessage` afterwards receives clean values.
-      if (m.fromRole === undefined || m.fromRole === null) { m.fromRole = m.kind === 'user' ? 'user' : (m.kind === 'system' ? 'system' : (m.kind === 'lead-order' || m.from === 'leader' ? 'lead' : 'owner')); legacyDirty = true; }
-      if (m.fromRole === 'lead' && m.from === 'leader') { m.from = 'lead'; legacyDirty = true; }
-      if (m.from === 'lead(成员)') { m.from = 'leader'; if (m.fromRole !== 'lead') m.fromRole = 'owner'; legacyDirty = true; }
-      if (m.kind === 'lead-order') { m.kind = 'chat'; legacyDirty = true; }
-      if (m.to && String(m.to).includes('lead(成员)')) {
-        m.to = String(m.to).split(',').map((p) => legacySeatName(p)).filter(Boolean).join(',') || '*';
-        legacyDirty = true;
-      }
-      const msg = canonicalMessage(m, room.id);
-      if (!Array.isArray(msg.toNames)) {
-        legacyDirty = true;
-        if (settingsDamagedNext) {
-          // Settings are damaged so `assignments` is not authoritative: derive a
-          // memory-only provisional recipient set (including all speakers in the log),
-          // tagged non-enumerably so it is NEVER persisted and is re-baked on repair.
-          msg.toNames = deriveCanonicalToNames(msg, null, speakerNames);
-          Object.defineProperty(msg, '_toNamesProvisional', { value: true, enumerable: false, writable: true, configurable: true });
-        } else {
-          msg.toNames = deriveCanonicalToNames(msg, nextAssignments, null);
-        }
+      const { msg, dirty } = canonicalizeLogRecord(rawM, room.id, settingsDamagedNext ? null : nextAssignments, speakerNames);
+      if (dirty) legacyDirty = true;
+      if (settingsDamagedNext && !Array.isArray(rawM.toNames)) {
+        // Settings are damaged so `assignments` is not authoritative: tag provisional `toNames` non-enumerably
+        // so it is NEVER persisted and is re-baked on repair.
+        Object.defineProperty(msg, '_toNamesProvisional', { value: true, enumerable: false, writable: true, configurable: true });
       }
       nextMessages.push(msg);
     }
@@ -866,12 +833,12 @@ export function apply(ctx, config = {}) {
     if (!next.dir) next.enabled = false;
     Object.assign(room, {
       enabled: next.enabled, dir: next.dir || '', rootId: next.rootId, title: next.title,
-      gateEnabled: next.gateEnabled, denyMemberTerminal: next.denyMemberTerminal,
-      msgBeforeCode: next.msgBeforeCode, enforceScopes: next.enforceScopes, gatedPrefixes: next.gatedPrefixes,
+      denyMemberTerminal: next.denyMemberTerminal,
+      enforceScopes: next.enforceScopes,
       ruleFile: next.ruleFile, rulesText: next.rulesText,
-      settingsDamaged: settingsDamagedNext, permitsDamaged: nextPermitsDamaged,
-      permitCounter, assignments: nextAssignments, seatClearedBefore: nextSeatClearedBefore,
-      permits: nextPermits, messages: nextMessages,
+      settingsDamaged: settingsDamagedNext,
+      assignments: nextAssignments, seatClearedBefore: nextSeatClearedBefore,
+      messages: nextMessages,
     });
     room.nextSeq = nextMessages.reduce((mx, m) => Math.max(mx, m.seq), 0) + 1;
 
@@ -885,6 +852,14 @@ export function apply(ctx, config = {}) {
       } catch (err) {
         ctx.logger.warn('[agent-hall] 旧日志规范化落盘失败（内存已规范化）：' + String(err?.message || err));
       }
+    }
+    // One-time removal of retired settings fields (reviewer / admin / permits / gate) from settings.json on disk:
+    if (sObj && typeof sObj === 'object' && !settingsDamagedNext && (
+      sObj.permits !== undefined || sObj.permitCounter !== undefined || sObj.gateEnabled !== undefined ||
+      sObj.gatedPrefixes !== undefined || sObj.reviewerName !== undefined || sObj.msgBeforeCode !== undefined ||
+      (Array.isArray(sObj.assignments) && sObj.assignments.some((a) => a?.role === 'reviewer' || a?.role === 'admin'))
+    )) {
+      try { commitSettings(room, () => {}, { quiet: true }); } catch {}
     }
     rebuildOutstanding(room);
   }
@@ -903,7 +878,7 @@ export function apply(ctx, config = {}) {
   }
 
   function needsReply(m) {
-    if (m.kind === 'system' || m.kind === 'verdict' || m.kind === 'report') return false;
+    if (m.kind === 'system' || m.kind === 'report') return false;
     if (Number.isInteger(m.replyTo) && m.replyTo > 0) return false;
     if (priorityOf(m) <= 1) return !isAckText(m.text);
     if (m.kind === 'question' || m.kind === 'proposal') return !isAckText(m.text);
@@ -929,7 +904,8 @@ export function apply(ctx, config = {}) {
     const cleared = room.seatClearedBefore || {};
     for (const m of room.messages) {
       if (!needsReply(m)) continue;
-      const keys = m.toNames; // always an array
+      const keys = m.toNames;
+      if (!Array.isArray(keys)) continue; // defensive guard: never crash on malformed legacy rows
       for (let i = 0; i < keys.length; i++) {
         const key = keys[i];
         if (!key) continue;
@@ -979,7 +955,7 @@ export function apply(ctx, config = {}) {
     room.appended = (room.appended || 0) + 1;
     rebuildOutstanding(room);
 
-    // 2. Periodic compaction: keep latest LOG_KEEP + all outstanding + full reply closure.
+    // 2. Periodic compaction: keep latest LOG_KEEP + all outstanding + child replies to retained messages.
     if (room.appended >= 500) {
       room.appended = 0;
       if (room.messages.length > LOG_KEEP) {
@@ -998,10 +974,16 @@ export function apply(ctx, config = {}) {
             }
           }
         }
-        const kept = [...keepBySeq.values()].sort((a, b) => a.seq - b.seq);
-        writeFileAtomicSync(room.logFile, kept.map((m) => JSON.stringify(m) + '\n').join(''));
-        room.messages = kept;
-        rebuildOutstanding(room);
+        // Compaction is best-effort maintenance: the new message was ALREADY appended & fsynced above.
+        // If compaction fails, keep in-memory log intact and never report the message as failed (avoids retry duplicates).
+        try {
+          const kept = [...keepBySeq.values()].sort((a, b) => a.seq - b.seq);
+          writeFileAtomicSync(room.logFile, kept.map((m) => JSON.stringify(m) + '\n').join(''));
+          room.messages = kept;
+          rebuildOutstanding(room);
+        } catch (err) {
+          ctx.logger.warn('[agent-hall] 日志压缩写盘失败（已跳过本次压缩，原消息与后续投递正常保留）：' + String(err?.message || err));
+        }
       }
     }
     pushEvent(room, 'message', full);
@@ -1110,6 +1092,7 @@ export function apply(ctx, config = {}) {
     return live ? ownerKey(selfNameOf(live)) : '';
   }
 
+  /** Pure read-only query of messages counted in `room.outstanding` for this agent's bucket (not a read-state tracker). */
   function pendingList(room, agentId) {
     const key = bucketKeyForAgent(room, agentId);
     if (!key || !(room.outstanding instanceof Map)) return [];
@@ -1118,15 +1101,7 @@ export function apply(ctx, config = {}) {
     return [...bucket.values()].sort((a, b) => priorityOf(a) - priorityOf(b) || a.seq - b.seq);
   }
 
-  function owesReply(room, agentId, seq) {
-    const key = bucketKeyForAgent(room, agentId);
-    return Boolean(key && room.outstanding instanceof Map && room.outstanding.get(key)?.has(seq));
-  }
-
-  /**
-   * THE single membership predicate: does `agent` belong to `room`'s owning Session tree?
-   * Used by canEnter, roleInRoom, and roomOf.
-   */
+  /** Session-tree rootId ownership check (used by canEnter and write-scope directory protection, NOT room membership). */
   function belongsToRoomTree(room, agent) {
     if (!room || !agent || !room.rootId) return false;
     if (isLeaderOf(room, agent)) return true;
@@ -1144,38 +1119,71 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * Role template for `agent` in `room`, using ONE explicit rule table:
-   *  - leader: room's root leader
-   *  - admin:  seat.role === 'admin' AND belongs to room's Session tree (binding-independent so switching halls never washes it)
-   *  - reviewer: seat.role === 'reviewer' AND agent is currently bound to THIS room
-   *  - owner (ordinary member): everything else
+   * Role for `agent` in `room`: 'lead' for the owning root session, 'owner' for all members.
    */
   function roleInRoom(room, agent) {
     if (!room || !agent || !room.enabled) return 'owner';
     if (isLeaderOf(room, agent)) return 'lead';
-    const seatName = norm(seatNameFor(room, agent));
-    const seat = room.assignments.get(seatName);
-    if (seat?.role === 'admin' && belongsToRoomTree(room, agent)) return 'admin';
-    if (seat?.role === 'reviewer' && belongsToRoomTree(room, agent) && currentBoundHallId(agent) === room.id) return 'reviewer';
     return 'owner';
   }
 
-  /** PURE query: which enabled hall does `agent` currently belong to? Writes NOTHING. */
+  /**
+   * THE single membership predicate (zero side effects): a non-leader session belongs to `room` iff it has an
+   * explicit persisted `bindings` entry to `room.id` (written by `hall_join`) AND its bound seat still exists in
+   * `room.assignments`. No "unbound seat-name guess" middle state: guards, delivery, roomOf and the robot ALL use
+   * this one rule, so online/offline/restart behavior never diverges.
+   */
+  function isMemberOfHall(room, agentOrId) {
+    if (!room || !room.enabled || !agentOrId) return false;
+    const agentId = typeof agentOrId === 'string' ? agentOrId : agentOrId.id;
+    if (!agentId || agentId === room.rootId) return false;
+    const b = bindings.get(agentId);
+    if (!b || b.roomId !== room.id || !b.seatName) return false;
+    return room.assignments.has(ownerKey(b.seatName));
+  }
+
+  /** List enabled halls where `agent` satisfies isMemberOfHall (incl. its bound hall). */
+  function memberHallsForAgent(agent) {
+    if (!agent) return [];
+    const rootId = rootOf(agent)?.id || agent.id;
+    const out = [];
+    for (const r of rooms.values()) {
+      if (!r.enabled || (r.rootId && r.rootId !== rootId)) continue;
+      if (isMemberOfHall(r, agent)) out.push(r);
+    }
+    return out;
+  }
+
+  /**
+   * PURE query: which enabled hall does `agent` default to when `hall` param is omitted? Writes NOTHING.
+   * Priority:
+   *   1. Explicit `bindings` entry to an enabled hall in its root tree (never crosses to default hall if closed);
+   *   2. Non-leader member: enabled halls where isMemberOfHall is true (bound halls) — if exactly one, return it;
+   *      otherwise undefined;
+   *   3. Leader / root session: its enabled default hall, or its sole owned enabled hall if no default hall exists.
+   */
   function roomOf(agent) {
     if (!agent) return undefined;
-    const boundId = currentBoundHallId(agent);
-    if (boundId && rooms.has(boundId) && belongsToRoomTree(rooms.get(boundId), agent)) {
-      return rooms.get(boundId);
+    const rootId = rootOf(agent)?.id || agent.id;
+    const b = bindings.get(agent.id);
+    // Explicit binding is authoritative: never fall back to another hall if bound hall is closed or deleted.
+    if (b?.roomId) {
+      if (!rooms.has(b.roomId)) return undefined;
+      const br = rooms.get(b.roomId);
+      if (br.enabled && (!br.rootId || br.rootId === rootId)) return br;
+      return undefined;
     }
-    if (isLeader(agent) || (rootOf(agent)?.id && rootOf(agent).id !== agent.id)) {
-      const rootId = rootOf(agent)?.id || agent.id;
+    const mine = memberHallsForAgent(agent);
+    if (mine.length === 1) return mine[0];
+    // Leader fallback: default hall (id === rootId) if enabled; otherwise if leader owns exactly ONE other
+    // enabled hall (e.g. only a standalone hall was opened via new_hall:true), return it so leader gets
+    // systemPrompt injection and hall_say / hall_inbox / hall_roster without hall param work properly.
+    // Multiple owned halls (no unambiguous default) -> undefined so caller must pass `hall` explicitly.
+    if (isLeader(agent)) {
       const def = rooms.get(rootId);
-      // If a default hall exists, it governs (closing it restores "zero disturbance" unless bound to another hall).
-      if (def && def.rootId === rootId) return def.enabled ? def : undefined;
-      // Pure standalone mode (never created a default hall): fall back to this root's enabled hall.
-      for (const r of rooms.values()) {
-        if (r.enabled && r.rootId === rootId) return r;
-      }
+      if (def && def.rootId === rootId && def.enabled) return def;
+      const owned = [...rooms.values()].filter((r) => r.enabled && r.rootId === rootId && isLeaderOf(r, agent));
+      if (owned.length === 1) return owned[0];
     }
     return undefined;
   }
@@ -1234,27 +1242,17 @@ export function apply(ctx, config = {}) {
     return undefined;
   }
 
-  /** HTTP ownership check: does `sessionId` belong to `room`'s root session tree? */
-  function sessionBelongsToRoom(room, sessionId) {
-    const sid = String(sessionId || '').trim();
-    if (!room || !room.enabled || !room.rootId || !sid) return false;
-    const live = ctx.agents.get(sid);
-    const rootId = live ? (rootOf(live)?.id || live.id) : sid;
-    return Boolean(rootId && room.rootId === rootId);
-  }
-
   /**
-   * Boss-only HTTP check: `sessionId` must BE the room's root session id (`room.rootId`).
-   * If that root agent is currently online in `ctx.agents`, it must also pass `isLeader` (never a subagent).
-   * If the root agent is offline (`!rootLive`), allow it — the boss posting from the panel MUST be able to
-   * deliver an urgent instruction to members and wake a sleeping root tree.
+   * HTTP routes are the HUMAN BOSS PANEL (protected by host webServer `auth: 'required'` and same-origin write checks).
+   * Team isolation applies to AI sessions/tools (`canEnter` / `belongsToRoomTree`), NEVER to the human boss:
+   * the boss may view/subscribe/post to/toggle ANY enabled hall from ANY conversation's panel.
+   * We only refuse if the supplied session id resolves to a live SUBAGENT (never allow AI subagents to spoof boss).
    */
-  function sessionIsRootBossOf(room, sessionId) {
-    if (!room || !room.enabled || !room.rootId) return false;
+  function isHumanPanelSessionAllowed(sessionId) {
     const sid = String(sessionId || '').trim();
-    if (!sid || sid !== room.rootId) return false;
-    const rootLive = ctx.agents.get(sid);
-    return rootLive ? (isLeader(rootLive) && rootLive.id === room.rootId) : true;
+    if (!sid) return false;
+    const live = ctx.agents.get(sid);
+    return live ? isLeader(live) : true;
   }
 
   function loadSessionTitle(rootId) {
@@ -1274,8 +1272,8 @@ export function apply(ctx, config = {}) {
 
   /**
    * THE ONE "open a hall" function used by every caller (default or standalone, tool / service / HTTP / creation).
-   * Handles both first-time creation (via optional `rootAgentOrRootId` lookup when `room` is null/undefined)
-   * and re-opening/updating an existing `room`. No duplicated dir/permits logic in sibling functions.
+   * Handles both first-time creation (when `target` is a rootId string or live root agent and no default hall exists yet)
+   * and re-opening/updating an existing `room`. No duplicated dir logic in sibling functions.
    */
   function openRoom(target, { dir, title } = {}) {
     // Resolve or create the room object first (not persisted yet).
@@ -1295,7 +1293,7 @@ export function apply(ctx, config = {}) {
           standalone: false,
           enabled: false,
         });
-        // Load any historical log/permits from disk first, then enable cleanly via the ONE transaction below.
+        // Load any historical log from disk first, then enable cleanly via the ONE transaction below.
         loadFromDisk(candidate);
         rooms.set(rootId, candidate);
         room = candidate;
@@ -1312,7 +1310,8 @@ export function apply(ctx, config = {}) {
         if (title && !room.standalone) draft.title = title;
       });
     }
-    if (createdDefault) loadSessionTitle(room.rootId);
+    // For non-standalone conversation halls, ensure title is refreshed from sessionQuery on open (no-op if cached).
+    if (createdDefault || !room.standalone) loadSessionTitle(room.rootId);
     return room;
   }
 
@@ -1342,7 +1341,13 @@ export function apply(ctx, config = {}) {
     const collideConv = [...rooms.values()].find((r) => r.enabled && !r.standalone && r.title.toLowerCase() === cleanTitle.toLowerCase());
     if (collideConv) throw new Error(`已存在同名对话大厅「${cleanTitle}」，请为独立大厅换一个不冲突的名称`);
     const rootAgent = ctx.agents.get(rootId);
-    const id = 'hall-' + randomUUID().slice(0, 8);
+    // Never collide with an existing directory on disk (even orphaned dirs lacking settings.json).
+    let id = '';
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const candidateId = 'hall-' + randomUUID().slice(0, 8);
+      if (!rooms.has(candidateId) && !fs.existsSync(path.join(STANDALONE_ROOT, candidateId))) { id = candidateId; break; }
+    }
+    if (!id) throw new Error('无法分配不冲突的独立大厅目录 ID，请重试');
     const room = makeRoom(id, {
       rootId,
       dir: dir ? resolveDirAgainst(cwdFallback || cwdOf(rootAgent), dir) : resolveHallDir('', rootAgent),
@@ -1353,6 +1358,10 @@ export function apply(ctx, config = {}) {
 
   /** Single helper to register a brand-new standalone room atomically: commit FIRST, register in `rooms` on success. */
   function persistNewStandaloneRoom(room, mutate, opts = {}) {
+    // Safety guard: only clean up the directory on failure if THIS call created it AND no authoritative
+    // settings.json existed before. Never delete pre-existing directories or message history.
+    const dirExistedBefore = fs.existsSync(room.hallDir);
+    const hadAuthoritativeSettings = fs.existsSync(room.settingsFile);
     try {
       commitSettings(room, (draft) => {
         draft.enabled = true;
@@ -1361,23 +1370,19 @@ export function apply(ctx, config = {}) {
       rooms.set(room.id, room);
       return room;
     } catch (err) {
-      try { fs.rmSync(room.hallDir, { recursive: true, force: true }); } catch {}
+      if (!dirExistedBefore && !hadAuthoritativeSettings && room.hallDir) {
+        try { fs.rmSync(room.hallDir, { recursive: true, force: true }); } catch {}
+      }
       throw err;
     }
   }
 
-  function createHall({ name: hallName, dir, reviewerName, ruleFile, gatedPrefixes, gateEnabled, rootId } = {}) {
+  function createHall({ name: hallName, dir, ruleFile, rootId } = {}) {
     const prep = prepareStandaloneRoom(hallName, { dir, rootId });
     if (prep.existed) return openRoom(prep.room, { dir });
     const { room } = prep;
     persistNewStandaloneRoom(room, (draft) => {
       draft.ruleFile = ruleFile || '';
-      draft.gatedPrefixes = Array.isArray(gatedPrefixes) ? [...gatedPrefixes] : [];
-      draft.gateEnabled = gateEnabled === true;
-      if (reviewerName) {
-        draft.assignments.set(norm(reviewerName), serializeSeat({ name: reviewerName, role: 'reviewer', duty: '', files: ['.'] }));
-        promoteReviewerIn(draft.assignments, reviewerName);
-      }
     });
     sysNotice(room, `交流大厅「${room.title}」已创建并开启`);
     return room;
@@ -1403,11 +1408,12 @@ export function apply(ctx, config = {}) {
 
   /** Global room-list listeners: Set of { rootId, notify, isOpen, cleanup }. */
   const globalListeners = new Set();
-  function notifyGlobalRoomsChanged(changedRootId = '') {
+  function notifyGlobalRoomsChanged(_changedRootId = '') {
     for (const entry of [...globalListeners]) {
       try {
         if (entry.isOpen && !entry.isOpen()) { globalListeners.delete(entry); continue; }
-        if (!changedRootId || !entry.rootId || entry.rootId === changedRootId) entry.notify();
+        // Human boss panel sees ALL enabled halls across teams, so any hall list change refreshes every panel.
+        entry.notify();
       } catch {
         globalListeners.delete(entry);
       }
@@ -1462,11 +1468,11 @@ export function apply(ctx, config = {}) {
   }
   // ==================== 投递（唯一通道：持久 queue） ====================
 
-  async function promptSession(sessionId, text) {
+  async function promptSession(sessionId, text, requestId) {
     const controller = ctx.get('sessionController');
     if (!controller || typeof controller.prompt !== 'function') throw new Error('宿主没有 sessionController，无法投递到根会话');
     await controller.prompt({
-      requestId: randomUUID(), sessionId, mode: 'queue', content: [{ type: 'text', text }],
+      requestId, sessionId, mode: 'queue', content: [{ type: 'text', text }],
     }, sig());
     if (typeof controller.resumeQueue !== 'function') return true;
     try { await controller.resumeQueue({ sessionId }); return true; }
@@ -1502,11 +1508,16 @@ export function apply(ctx, config = {}) {
 
   function isHallProtectedAgent(agent) {
     if (!agent) return false;
+    // Protect leader of an enabled hall, or explicitly bound members recognized by isMemberOfHall.
+    if (isLeader(agent)) {
+      const def = roomOf(agent);
+      if (def && def.enabled) return true;
+      for (const r of rooms.values()) if (r.enabled && isLeaderOf(r, agent)) return true;
+      return false;
+    }
     const room = roomOf(agent);
     if (!room || !room.enabled) return false;
-    if (isLeaderOf(room, agent)) return true;
-    const b = bindings.get(agent.id);
-    return Boolean(b && b.roomId === room.id);
+    return isMemberOfHall(room, agent);
   }
 
   function isTransientRetryableFailure(failure) {
@@ -1565,15 +1576,7 @@ export function apply(ctx, config = {}) {
       if (firstKey !== undefined && firstKey !== stepKey) recoveryCounts.delete(firstKey);
     }
 
-    let delayMs;
-    if (Number.isFinite(failure.providerRetryAfterMs) && failure.providerRetryAfterMs > 0) {
-      // Jitter first (0-5% on upstream Retry-After) then cap strictly at HALL_FALLBACK_MAX_RETRY_AFTER_MS,
-      // so total wait NEVER exceeds the documented 120s ceiling.
-      const jittered = failure.providerRetryAfterMs * (1 + Math.random() * 0.05);
-      delayMs = Math.round(Math.min(jittered, HALL_FALLBACK_MAX_RETRY_AFTER_MS));
-    } else {
-      delayMs = Math.min(1000 * (2 ** (retry - 1)), 15000);
-    }
+    const delayMs = HALL_RETRY_DELAY_MS;
 
     const provider = config?.provider || 'unknown';
     const fusedSignal = signal ? AbortSignal.any([signal, recoveryLifetime.signal]) : recoveryLifetime.signal;
@@ -1613,117 +1616,121 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * THE single delivery function: `deliver(room, targetId, text)`.
+   * THE single delivery function: `deliver(room, targetId, text, hallSeq?)`.
    * - Root leader (ordinary Session): `sessionController.prompt` queue + `resumeQueue`.
-   * - Any subagent: `ctx.subagents.prompt({ childSessionId, delivery: 'queue', content })` after `ensureTreeRootLive`.
-   * If `subagents.prompt` is unavailable, throw and let caller report in `failed`
-   * (the message is already fsync-persisted in the hall log and in the recipient's outstanding queue).
+   * - Any subagent: `ctx.subagents.prompt({ requestId, childSessionId, delivery: 'queue', content })` after `ensureTreeRootLive`.
+   * When `hallSeq` is provided, an identical undelivered (still-unconsumed in inbox) notification for the same
+   * hall message is NOT pushed a second time; once consumed, read via hall_inbox, or replied to, it never re-fires.
    */
-  async function deliver(room, targetId, text) {
+  async function deliver(room, targetId, text, hallSeq) {
     if (!targetId) throw new Error('投递目标 id 为空');
-    if (targetId === room.rootId || (ctx.agents.get(targetId) && isLeaderOf(room, ctx.agents.get(targetId)))) {
-      const woke = await promptSession(targetId, text);
-      return { mode: woke ? 'leader-inbox' : 'leader-queued' };
+    const trackKey = Number.isInteger(hallSeq) && hallSeq > 0 ? `${targetId}\n${room.id}:${hallSeq}` : '';
+    if (trackKey) {
+      const prev = deliveredNotices.get(trackKey);
+      if (deliveredNotices.size > MAX_TRACKED_NOTICES) {
+        const oldest = deliveredNotices.keys().next().value;
+        if (oldest !== undefined) deliveredNotices.delete(oldest);
+      }
+      const liveAgent = ctx.agents.get(targetId);
+      if (prev && liveAgent && reconcileNoticeRecord(liveAgent, prev)) {
+        return { mode: 'already-in-inbox' };
+      }
     }
-    if (typeof ctx.subagents.prompt !== 'function') throw new Error('宿主没有 subagents.prompt，无法按 queue 队列向子代理投递');
-    await ensureTreeRootLive(room);
-    await ctx.subagents.prompt({
-      childSessionId: targetId, delivery: 'queue', content: [{ type: 'text', text }],
-    }, sig());
-    return { mode: 'subagent-queue' };
+    const requestId = randomUUID();
+    if (trackKey) deliveredNotices.set(trackKey, { requestId });
+    let mode;
+    if (targetId === room.rootId || (ctx.agents.get(targetId) && isLeaderOf(room, ctx.agents.get(targetId)))) {
+      const woke = await promptSession(targetId, text, requestId);
+      mode = woke ? 'leader-inbox' : 'leader-queued';
+    } else {
+      if (typeof ctx.subagents.prompt !== 'function') throw new Error('宿主没有 subagents.prompt，无法按 queue 队列向子代理投递');
+      await ensureTreeRootLive(room);
+      await ctx.subagents.prompt({
+        requestId, childSessionId: targetId, delivery: 'queue', content: [{ type: 'text', text }],
+      }, sig());
+      mode = 'subagent-queue';
+    }
+    if (trackKey) {
+      const liveAgent = ctx.agents.get(targetId);
+      const rec = deliveredNotices.get(trackKey);
+      if (liveAgent && rec) reconcileNoticeRecord(liveAgent, rec);
+    }
+    return { mode };
   }
 
   /**
    * Resolve `to` into `{ ids, names }` purely from `bindings` + `assignments` + session catalog.
-   * Only seat names that actually exist (seat in assignments, a live/bound member,
-   * or a descendant in the root's catalog) produce `toNames` buckets — never a typo dead bucket.
+   * Only seat names that actually belong to THIS hall (present in `assignments` or explicitly bound via `bindings`)
+   * produce `toNames` buckets — never a typo dead bucket and never an unassigned sibling from the root tree.
    */
   async function resolveTargets(room, to, excludeAgentId) {
     const bucketNames = new Set();
     const idSet = new Set();
+    const coveredSeats = new Set(); // seats that got at least one delivery recipient id
 
-    const rootMembers = new Map(); // normName -> [agentId]
+    // Strict per-hall scoping: ONLY sessions explicitly bound to THIS hall via isMemberOfHall (online OR offline/cold,
+    // since bindings are persisted on disk) are delivery candidates. Zero name-guessing from root siblings.
+    const holderCandidates = new Map(); // normSeatName -> [agentId]
     for (const [aid, b] of bindings.entries()) {
       if (b.roomId === room.id && b.seatName) {
         const k = ownerKey(b.seatName);
-        if (!rootMembers.has(k)) rootMembers.set(k, []);
-        rootMembers.get(k).push(aid);
-      }
-    }
-    // Also include live members of this root whose selfName matches, so unbound but live children are discoverable.
-    for (const a of ctx.agents.list()) {
-      if (!isLeader(a) && rootOf(a)?.id === room.rootId) {
-        const k = ownerKey(selfNameOf(a));
-        if (k && k !== 'lead') {
-          if (!rootMembers.has(k)) rootMembers.set(k, []);
-          if (!rootMembers.get(k).includes(a.id)) rootMembers.get(k).push(a.id);
-        }
+        if (!room.assignments.has(k)) continue;
+        if (!holderCandidates.has(k)) holderCandidates.set(k, []);
+        if (!holderCandidates.get(k).includes(aid)) holderCandidates.get(k).push(aid);
       }
     }
 
     const pickHolderId = (ids) => {
       const liveBound = ids.find((id) => bindings.get(id)?.roomId === room.id && ctx.agents.get(id));
       const liveAny = ids.find((id) => ctx.agents.get(id));
-      return liveBound || liveAny || ids[0];
+      const boundAny = ids.find((id) => bindings.get(id)?.roomId === room.id);
+      return liveBound || liveAny || boundAny || ids[0];
     };
+    const idsHasLiveHolder = (ids, excludeId) => (ids || []).some((id) => id !== excludeId && Boolean(ctx.agents.get(id)));
+    // Resolve sender's own seat WITHOUT fabricating a fake agent object: check leader id, explicit binding, live selfName.
+    const senderLive = excludeAgentId ? ctx.agents.get(excludeAgentId) : null;
+    const senderBind = excludeAgentId ? bindings.get(excludeAgentId) : null;
+    let senderSeatKey = '';
+    if (excludeAgentId && excludeAgentId === room.rootId) senderSeatKey = 'lead';
+    else if (senderBind?.roomId === room.id && senderBind.seatName) senderSeatKey = ownerKey(senderBind.seatName);
+    else if (senderLive) senderSeatKey = ownerKey(selfNameOf(senderLive));
 
     if (to && to !== '*') {
       const parts = [...new Set(String(to).split(',').map((s) => ownerKey(lastSeg(s.trim()))).filter(Boolean))];
-      const needCatalog = [];
+      const addressedSeats = [];
       for (const n of parts) {
         if (n === 'lead') {
           if (room.rootId && room.rootId !== excludeAgentId) idSet.add(room.rootId);
           bucketNames.add('lead');
           continue;
         }
-        const ids = (rootMembers.get(n) || []).filter((id) => id !== excludeAgentId);
+        if (n !== senderSeatKey) addressedSeats.push(n);
+        const ids = (holderCandidates.get(n) || []).filter((id) => id !== excludeAgentId);
+        if (room.assignments.has(n)) bucketNames.add(n);
         if (ids.length) {
-          bucketNames.add(n);
           const chosen = pickHolderId(ids);
-          if (chosen) idSet.add(chosen);
-        } else if (room.assignments.has(n)) {
-          bucketNames.add(n); // known offline seat still owes reply when it comes online
-          needCatalog.push(n);
-        } else {
-          needCatalog.push(n); // candidate from catalog (no seat yet)
+          if (chosen) { idSet.add(chosen); coveredSeats.add(n); }
         }
       }
-      if (needCatalog.length) {
-        let desc = [];
-        try { desc = room.rootId ? (await ctx.subagents.listDescendants(room.rootId, sig()) || []) : []; } catch { desc = []; }
-        const catalogByName = new Map();
-        for (const d of desc) {
-          if (!d?.id || d.kind === 'diagnostic') continue;
-          const k = ownerKey(lastSeg(d.path || d.name || ''));
-          if (!k) continue;
-          if (!catalogByName.has(k)) catalogByName.set(k, []);
-          catalogByName.get(k).push({ id: d.id, name: lastSeg(d.path || d.name || '') });
-        }
-        for (const n of needCatalog) {
-          const entries = (catalogByName.get(n) || []).filter((e) => e.id !== excludeAgentId);
-          if (entries.length) {
-            const live = entries.filter((e) => ctx.agents.get(e.id));
-            const chosen = (live[0] || entries[entries.length - 1]);
-            idSet.add(chosen.id);
-            bucketNames.add(n);
-          }
-          // If not in catalog and not a seat and not a live member: intentionally NO bucket (typo dropped cleanly).
-        }
-      }
-      return { ids: [...idSet], names: [...bucketNames] };
+      const offlineSeats = addressedSeats.filter((k) => !coveredSeats.has(k) && !idsHasLiveHolder(holderCandidates.get(k) || [], excludeAgentId));
+      return { ids: [...idSet], names: [...bucketNames], offlineSeats };
     }
 
     // Broadcast '*'
     if (room.rootId && room.rootId !== excludeAgentId) idSet.add(room.rootId);
     bucketNames.add('lead');
-    const seatKeys = new Set([...room.assignments.keys(), ...rootMembers.keys()]);
+    const seatKeys = new Set([...room.assignments.keys(), ...holderCandidates.keys()]);
     for (const k of seatKeys) {
       if (!k || k === 'lead') continue;
       bucketNames.add(k);
-      const liveHolder = (rootMembers.get(k) || []).find((id) => id !== excludeAgentId && ctx.agents.get(id));
-      if (liveHolder) idSet.add(liveHolder);
+      const liveHolder = (holderCandidates.get(k) || []).find((id) => id !== excludeAgentId && ctx.agents.get(id));
+      if (liveHolder) { idSet.add(liveHolder); coveredSeats.add(k); continue; }
+      // Offline seat with an explicit binding to this hall: wake its historical session (subagents.prompt resumes it).
+      const boundOffline = (holderCandidates.get(k) || []).find((id) => id !== excludeAgentId && bindings.get(id)?.roomId === room.id);
+      if (boundOffline) { idSet.add(boundOffline); coveredSeats.add(k); }
     }
-    return { ids: [...idSet], names: [...bucketNames] };
+    const offlineSeats = [...seatKeys].filter((k) => k && k !== 'lead' && k !== senderSeatKey && !coveredSeats.has(k) && !idsHasLiveHolder(holderCandidates.get(k) || [], excludeAgentId));
+    return { ids: [...idSet], names: [...bucketNames], offlineSeats };
   }
 
   // ==================== 派生展示 ====================
@@ -1742,11 +1749,64 @@ export function apply(ctx, config = {}) {
 
   function pendingAcrossRooms(agent, roomFilter) {
     const merged = new Map();
-    for (const r of (roomFilter || relatedRoomsForAgent(agent))) {
+    // Unread hints scope to halls this agent ACTUALLY belongs to per the single predicate isMemberOfHall
+    // (or leader's current room), never unrelated standalone halls merely sharing the same root.
+    const relevant = roomFilter || (() => {
+      const set = new Map();
+      const mine = roomOf(agent);
+      if (mine?.enabled) set.set(mine.id, mine);
+      for (const r of memberHallsForAgent(agent)) set.set(r.id, r);
+      return [...set.values()];
+    })();
+    for (const r of relevant) {
       if (!r.enabled) continue;
       for (const m of pendingList(r, agent.id)) merged.set(`${r.id}:${m.seq}`, { msg: m, room: r });
     }
     return [...merged.values()].sort((a, b) => priorityOf(a.msg) - priorityOf(b.msg) || a.msg.seq - b.msg.seq);
+  }
+
+  // Agent-scoped memory-only record of hall messages already read via hall_inbox (drives non-locking hints only).
+  const readMessagesByAgent = new Map(); // agentId -> Set(`${roomId}:${seq}`)
+  function markHallMessagesRead(agentId, roomId, seqs) {
+    if (!agentId) return;
+    let set = readMessagesByAgent.get(agentId);
+    if (!set) { set = new Set(); readMessagesByAgent.set(agentId, set); }
+    for (const seq of seqs) set.add(`${roomId}:${seq}`);
+  }
+
+  // Track not-yet-consumed inbox notifications delivered by hall_say so already-read/replied ones
+  // never re-appear in a later turn (fixes "stale inbox replay after already replied").
+  // Key: `${targetId}\n${roomId}:${seq}` -> { requestId, messageId? }
+  const deliveredNotices = new Map();
+  const MAX_TRACKED_NOTICES = 20000;
+
+  function liveInboxItems(agent) {
+    if (!agent?.inbox) return [];
+    const a = Array.isArray(agent.inbox.nextTurn) ? agent.inbox.nextTurn : [];
+    const b = Array.isArray(agent.inbox.nextStep) ? agent.inbox.nextStep : [];
+    return [...a, ...b];
+  }
+
+  function reconcileNoticeRecord(agent, rec) {
+    if (!agent?.inbox || !rec) return false;
+    const items = liveInboxItems(agent);
+    const found = items.find((m) => (rec.messageId && m.id === rec.messageId) || (rec.requestId && m.source?.rpcId === rec.requestId));
+    if (found) { rec.messageId = found.id; return true; }
+    return false;
+  }
+
+  function withdrawDeliveredNotices(agent, roomId, seqs) {
+    if (!agent?.inbox || !seqs.length) return;
+    for (const seq of seqs) {
+      const key = `${agent.id}\n${roomId}:${seq}`;
+      const rec = deliveredNotices.get(key);
+      if (!rec) continue;
+      const pending = reconcileNoticeRecord(agent, rec);
+      if (pending && rec.messageId && typeof agent.inbox.remove === 'function') {
+        try { agent.inbox.remove(rec.messageId); } catch {}
+      }
+      deliveredNotices.delete(key);
+    }
   }
 
   function pendingNotice(agentId) {
@@ -1754,16 +1814,22 @@ export function apply(ctx, config = {}) {
     if (!agent) return '';
     const items = pendingAcrossRooms(agent);
     if (!items.length) return '';
-    const urg = items.filter((x) => priorityOf(x.msg) <= 1);
-    const oth = items.filter((x) => priorityOf(x.msg) > 1);
+    const readSet = readMessagesByAgent.get(agentId);
+    const unread = items.filter((x) => !readSet?.has(`${x.room.id}:${x.msg.seq}`));
+    if (!unread.length) return '';
+    const urg = unread.filter((x) => priorityOf(x.msg) <= 1);
+    const oth = unread.filter((x) => priorityOf(x.msg) > 1);
     let s = '';
     if (urg.length) {
-      s += '\n\n[⚡ 最高优先级任务：必须先执行以下 boss/leader 指令，完成后用 hall_say 带 hall 和 reply_to 回执，回执前禁止其他非只读工具改动]\n'
-        + urg.map((x) => `  #${x.msg.seq}（来自 ${priorityOf(x.msg) === 0 ? 'boss' : 'leader'} · 大厅「${x.room.title}」，回执 hall="${x.room.id}" reply_to=${x.msg.seq}）：${String(x.msg.text).slice(0, 240)}`).join('\n');
+      s += '\n\n[提示：大厅里有未读/未回应的重要发言（仅供参考，可直接干活；本次会话内用 hall_inbox 读过后此处不再提示，不强制回复，回复谁由你决定）]\n'
+        + urg.map((x) => {
+          const replyTarget = x.msg.fromRole === 'user' ? 'lead' : x.msg.from;
+          return `  #${x.msg.seq}（来自 ${x.msg.fromRole === 'user' ? 'boss' : 'leader'}「${x.msg.from}」 · 大厅「${x.room.title}」，如需回复示例 JSON：{"hall":"${x.room.id}","to":"${replyTarget}","reply_to":${x.msg.seq},"message":"你的回答"}）：${String(x.msg.text).slice(0, 240)}`;
+        }).join('\n');
     }
     if (oth.length) {
-      s += '\n\n[待回复消息（请用 hall_say(hall, reply_to=编号) 回复）]\n'
-        + oth.map((x) => `  #${x.msg.seq}（来自 ${x.msg.from}${x.msg.fromRole === 'admin' ? '[管理员]' : ''} · 大厅「${x.room.title}」，hall="${x.room.id}"）：${String(x.msg.text).slice(0, 140)}`).join('\n');
+      s += '\n\n[提示：还有未读/未回应的成员发言（仅供参考；如需回应示例 JSON 见下，不强制回执）：]\n'
+        + oth.map((x) => `  #${x.msg.seq}（来自 ${x.msg.from} · 大厅「${x.room.title}」，如需回复 JSON：{"hall":"${x.room.id}","to":"${x.msg.from}","reply_to":${x.msg.seq},"message":"你的回答"}）：${String(x.msg.text).slice(0, 140)}`).join('\n');
     }
     return s;
   }
@@ -1774,22 +1840,15 @@ export function apply(ctx, config = {}) {
 
   function rosterOf(room) {
     const bySeat = new Map();
-    const seatNames = new Set([
-      ...room.assignments.keys(),
-      ...[...bindings.values()].filter((b) => b.roomId === room.id && b.seatName).map((b) => ownerKey(b.seatName)),
-    ]);
+    // Roster reflects authoritative seats in `assignments` ONLY (stale bindings to removed seats never show up).
+    const seatNames = new Set(room.assignments.keys());
     for (const key of seatNames) {
       if (!key || key === 'lead') continue;
       const asg = room.assignments.get(key);
-      // Find live holder of this seat (bound id online, else live session in root with matching selfName).
+      // Find live bound holder of this seat (pure-binding membership: only bound session ids can hold it).
       let liveHolderId = '';
       for (const [aid, b] of bindings) {
         if (b.roomId === room.id && ownerKey(b.seatName) === key && ctx.agents.get(aid)) { liveHolderId = aid; break; }
-      }
-      if (!liveHolderId) {
-        for (const a of ctx.agents.list()) {
-          if (!isLeader(a) && rootOf(a)?.id === room.rootId && ownerKey(selfNameOf(a)) === key) { liveHolderId = a.id; break; }
-        }
       }
       const displayName = asg?.name || bindings.get(liveHolderId)?.seatName || key;
       bySeat.set(key, {
@@ -1805,11 +1864,6 @@ export function apply(ctx, config = {}) {
     return [...bySeat.values()];
   }
 
-  function listPermits(room) {
-    const now = Date.now();
-    return [...room.permits.values()].map((p) => ({ ...p, active: !p.revoked && now <= p.expiresAt })).reverse().slice(0, 30);
-  }
-
   function cleanSeatName(rawName) {
     const clean = lastSeg(String(rawName || '').trim());
     if (!clean || clean === '*' || clean.includes('/') || clean.includes('\\')) throw new Error(`成员 name 不合法：${rawName}`);
@@ -1819,26 +1873,16 @@ export function apply(ctx, config = {}) {
   }
 
   function normaliseSeatRole(spec) {
-    const { role, template } = spec || {};
-    if (template !== undefined) {
-      if (template !== 'member' && template !== 'admin') throw new Error(`template 只能是 member 或 admin（收到：${template}）`);
-      if (template === 'admin') {
-        if (role !== undefined && role !== 'admin') throw new Error('template="admin" 时 role 不能设为 owner/reviewer');
-        return 'admin';
-      }
-      return role === 'reviewer' ? 'reviewer' : 'owner';
-    }
-    if (role === 'admin' || role === 'reviewer') return role;
-    if (role !== undefined && role !== 'owner') throw new Error(`role 只能是 owner / reviewer / admin（收到：${role}）`);
+    const { role } = spec || {};
+    if (role !== undefined && role !== 'owner') throw new Error(`席位角色只能是 owner（普通成员）${role === 'admin' ? '（角色 admin 已取消，由内置机器人负责异常报警）' : ''}（收到：${role}）`);
     return 'owner';
   }
 
   function buildAssignedSeat(room, spec, prior) {
     const clean = cleanSeatName(spec?.name);
     const prev = prior || room.assignments.get(norm(clean));
-    const role = (spec?.role !== undefined || spec?.template !== undefined)
-      ? normaliseSeatRole(spec)
-      : (prev?.role || 'owner');
+    normaliseSeatRole(spec);
+    const role = 'owner';
     const files = spec?.files;
     if (files !== undefined && (!Array.isArray(files) || files.some((f) => typeof f !== 'string'))) {
       throw new Error(`席位「${clean}」的 files 必须是字符串数组`);
@@ -1847,27 +1891,8 @@ export function apply(ctx, config = {}) {
       name: clean,
       role,
       duty: spec?.duty === undefined ? (prev?.duty || '') : String(spec.duty).trim(),
-      files: role === 'admin' ? [] : (files === undefined ? (prev?.files || []) : files.map((f) => resolveRoomRelPath(room.dir, String(f).trim()))),
+      files: files === undefined ? (prev?.files || []) : files.map((f) => resolveRoomRelPath(room.dir, String(f).trim())),
     });
-  }
-
-  function buildJoinSeat(room, { name, duty }) {
-    const clean = cleanSeatName(name);
-    const prev = room.assignments.get(norm(clean));
-    if (prev) return serializeSeat(prev);
-    return serializeSeat({ name: clean, role: 'owner', duty: duty === undefined ? '' : String(duty).trim(), files: [] });
-  }
-
-  /** Set seat `reviewerName` to role 'reviewer' in `assignmentsMap` in place, demoting other reviewers to 'owner'. */
-  function promoteReviewerIn(assignmentsMap, reviewerName) {
-    const rn = cleanSeatName(reviewerName);
-    const seat = assignmentsMap.get(norm(rn));
-    if (!seat) throw new Error(`大厅里没有席位「${rn}」，请先用 hall_assign 添加该席位再设它为审查`);
-    if (seat.role === 'admin') throw new Error(`「${rn}」是管理员模板，管理员不参与签发通行证`);
-    for (const [key, entry] of assignmentsMap) {
-      if (key !== norm(rn) && entry.role === 'reviewer') assignmentsMap.set(key, serializeSeat({ ...entry, role: 'owner' }));
-    }
-    assignmentsMap.set(norm(rn), serializeSeat({ ...seat, role: 'reviewer' }));
   }
 
   function idDisplayName(room, agentId) {
@@ -1900,6 +1925,7 @@ export function apply(ctx, config = {}) {
   }
 
   function ruleWriteScopeForRoom(room, agent, targetRealPaths, strictTeamOnly) {
+    if (!room.dir) return { insideRel: [] };
     const baseReal = resolveRealPath(room.dir);
     const insideRel = [];
     const outsideAbs = [];
@@ -1914,7 +1940,7 @@ export function apply(ctx, config = {}) {
       }
       if (insideRel.length) {
         const asg = memberKey ? room.assignments.get(memberKey) : undefined;
-        if (!asg || asg.role === 'admin') {
+        if (!asg) {
           return { denial: { reason: `[职责写域限制] 你不是大厅「${room.title}」的执行席位成员，不能修改它的文件。`, info: { code: 'HALL_SCOPE_VIOLATION' } } };
         }
         if (!Array.isArray(asg.files) || asg.files.length === 0) {
@@ -1929,92 +1955,54 @@ export function apply(ctx, config = {}) {
     return { insideRel };
   }
 
-  function ruleLandingGateForRoom(room, agent, insideRel) {
-    if (!room.gateEnabled || !room.gatedPrefixes.length || !insideRel.length) return undefined;
-    const teamMember = belongsToRoomTree(room, agent);
-    const memberKey = teamMember ? ownerKey(seatNameFor(room, agent)) : '';
-    const prefixes = room.gatedPrefixes.map(norm).filter(Boolean);
-    const hit = insideRel.filter((r) => prefixes.some((pre) => matchesPathRule(r, pre)));
-    if (!hit.length) return undefined;
-    const permit = teamMember ? [...(room.permits instanceof Map ? room.permits.values() : [])].find((p) =>
-      p && !p.revoked && typeof p.expiresAt === 'number' && Date.now() <= p.expiresAt &&
-      Array.isArray(p.files) && hit.every((hf) => p.files.some((pf) => matchesPathRule(hf, pf))) &&
-      (Array.isArray(p.owners) && (p.owners.length === 0 || p.owners.some((o) => ownerKey(o) === memberKey)))
-    ) : undefined;
-    if (permit) return undefined;
-    const reviewerNames = [...room.assignments.values()].filter((a) => a.role === 'reviewer').map((a) => a.name);
-    const reviewerHint = reviewerNames.length ? reviewerNames.join('、') : 'reviewer（请 leader 先指定审查席位）';
-    return {
-      denial: { reason: `[落码闸拦截] ${hit.join(', ')} 属于大厅「${room.title}」受控目录，未获审查有效通行证。请先向审查（${reviewerHint}）提提案获批。`, info: { code: 'HALL_LANDING_GATE' } },
-    };
-  }
-
   function buildGuardContext(exec) {
     const agent = exec.agent;
     if (!agent) return null;
     const action = classifyToolAction(exec);
     const related = relatedRoomsForAgent(agent);
-    const memberRulesRooms = related.filter((r) => !isLeaderOf(r, agent));
-    return { exec, agent, action, related, memberRulesRooms, crossPending: pendingAcrossRooms(agent, related) };
+    // Member-specific guard rules use isMemberOfHall — only explicitly bound members of a hall are constrained;
+    // unassigned/unjoined outsiders are never gagged by halls they never joined;
+    // cross-hall directory protection in ruleWriteScope still shields every enforceScopes hall directory from anyone.
+    const memberRulesRooms = related.filter((r) => !isLeaderOf(r, agent) && isMemberOfHall(r, agent));
+    return { exec, agent, action, related, memberRulesRooms };
   }
 
-  // Pure rule table: EVERY rule returns `undefined` (pass), `{ skipAll: true }`, `{ denial: { reason, info } }`
-  // or `{ insideRel }` — ZERO IO, ZERO sysNotice side effects (normal flow denials NEVER spam hall messages).
+  // Pure rule table: EVERY rule returns `undefined` (pass), `{ skipAll: true }`, or `{ denial: { reason, info }, roomId? }`
+  // — ZERO IO, ZERO sysNotice side effects (normal flow denials NEVER spam hall messages).
   const GUARD_RULES = [
-    function ruleSelfAndAdmin(c) {
+    function ruleSelf(c) {
       if (c.action === 'self') return { skipAll: true };
-      if (c.action !== 'read') {
-        for (const r of c.related) {
-          if (!isLeaderOf(r, c.agent) && roleInRoom(r, c.agent) === 'admin') {
-            return { denial: { reason: `[管理员模板边界] 你是大厅「${r.title}」的管理员（负责协调、通知、用 hall_inspect 检查成员异常），不参与写代码、终端或其他带副作用的操作。请把任务通过 hall_say 指派给普通成员席位。`, info: { code: 'HALL_ADMIN_NO_WORK' } } };
-          }
-        }
-      }
       if (!c.related.length) return { skipAll: true };
     },
     function ruleTerminalBan(c) {
       if (c.action !== 'terminal') return;
       for (const r of c.memberRulesRooms) {
         if (r.denyMemberTerminal) return { denial: { reason: `[大厅终端限制] 大厅「${r.title}」禁止成员使用终端工具（${c.exec.name}）。`, info: { code: 'HALL_TERMINAL_FORBIDDEN' } } };
-        if (r.gateEnabled || r.enforceScopes) return { denial: { reason: `[大厅写保护] 大厅「${r.title}」启用了落码闸/职责写域，成员不能使用终端工具绕过文件校验。`, info: { code: 'HALL_TERMINAL_FORBIDDEN' } } };
+        if (r.enforceScopes) return { denial: { reason: `[大厅写保护] 大厅「${r.title}」启用了职责写域，成员不能使用终端工具绕过文件校验。`, info: { code: 'HALL_TERMINAL_FORBIDDEN' } } };
       }
     },
-    function rulePriorityLock(c) {
-      if (c.action === 'read') return;
-      const urgent = c.crossPending.filter((x) => priorityOf(x.msg) <= 1);
-      if (!urgent.length) return;
-      const b = urgent[0].msg;
-      const fromRoom = urgent[0].room;
-      return { denial: { reason: `[最高优先级锁定] 你还有 ${priorityOf(b) === 0 ? 'boss' : 'leader'} 的指令 #${b.seq}（大厅「${fromRoom.title}」）未回执：「${String(b.text).slice(0, 60)}」。请执行后用 hall_say(hall="${fromRoom.id}", to="lead", reply_to=${b.seq}, kind="report", message="执行结果") 回执。`, info: { code: 'HALL_PRIORITY_LOCK' } } };
-    },
-    function ruleMsgBeforeCode(c) {
-      if (c.action === 'read') return;
-      const gatedPending = c.crossPending.filter((x) => priorityOf(x.msg) > 1 && x.room.msgBeforeCode);
-      if (!gatedPending.length) return;
-      const first = gatedPending[0];
-      return { denial: { reason: `[消息优先] 你还有 ${gatedPending.length} 条未回复消息（如大厅「${first.room.title}」#${first.msg.seq}），请先 hall_say(hall="${first.room.id}", reply_to=${first.msg.seq}, message="...") 逐条回复后再改代码/跑终端。`, info: { code: 'HALL_PENDING_MESSAGES' } } };
-    },
-    function ruleWriteScopeAndGate(c) {
+    function ruleWriteScope(c) {
       if (c.action !== 'write') return { skipAll: true };
       const { exec, agent, memberRulesRooms } = c;
       const rawPaths = extractWritePaths(exec.arguments);
-      const protectedRooms = memberRulesRooms.filter((r) => r.gateEnabled || r.enforceScopes);
+      const protectedRooms = memberRulesRooms.filter((r) => r.enforceScopes);
       if (!rawPaths.length) {
-        if (protectedRooms.length) return { denial: { reason: `[大厅写保护] 无法解析 ${exec.name} 的目标文件路径，落码闸/写域拒绝放行。`, info: { code: 'HALL_WRITE_PATH_UNKNOWN' } } };
+        if (protectedRooms.length) return { denial: { reason: `[大厅写保护] 无法解析 ${exec.name} 的目标文件路径，职责写域拒绝放行。`, info: { code: 'HALL_WRITE_PATH_UNKNOWN' } } };
         return { skipAll: true };
       }
       if (exec.host !== undefined && exec.host !== null && exec.host !== '' && protectedRooms.length) {
-        return { denial: { reason: '[大厅写保护] 远程执行宿主（exec.host）下的文件写入无法与本地大厅目录做 realpath 校验，落码闸/写域拒绝放行。', info: { code: 'HALL_SCOPE_VIOLATION' } } };
+        return { denial: { reason: '[大厅写保护] 远程执行宿主（exec.host）下的文件写入无法与本地大厅目录做 realpath 校验，职责写域拒绝放行。', info: { code: 'HALL_SCOPE_VIOLATION' } } };
       }
-      const cwd = exec.host?.cwd || cwdOf(agent);
+      const cwd = cwdOf(agent);
       let targetRealPaths;
       try { targetRealPaths = rawPaths.map((raw) => resolveRealPath(resolveWritePath(cwd, raw))); }
       catch (err) { return { denial: { reason: `[大厅写保护] 无法解析写入目标路径：${String(err?.message || err)}`, info: { code: 'HALL_WRITE_PATH_UNKNOWN' } } }; }
 
       const candidate = new Map();
-      for (const r of memberRulesRooms) if (r.gateEnabled || r.enforceScopes) candidate.set(r.id, { room: r, strictTeamOnly: true });
+      for (const r of memberRulesRooms) if (r.enforceScopes) candidate.set(r.id, { room: r, strictTeamOnly: true });
       for (const other of rooms.values()) {
-        if (!other.enabled || candidate.has(other.id) || (!other.gateEnabled && !other.enforceScopes)) continue;
+        if (!other.enabled || candidate.has(other.id) || !other.enforceScopes) continue;
+        if (!other.dir) continue;
         if (isLeaderOf(other, agent)) continue;
         const baseReal = resolveRealPath(other.dir || '');
         if (targetRealPaths.some((abs) => isPathInside(baseReal, abs))) candidate.set(other.id, { room: other, strictTeamOnly: false });
@@ -2023,8 +2011,6 @@ export function apply(ctx, config = {}) {
         if (isLeaderOf(targetRoom, agent)) continue;
         const scopeRes = ruleWriteScopeForRoom(targetRoom, agent, targetRealPaths, strictTeamOnly);
         if (scopeRes?.denial) return { ...scopeRes, roomId: targetRoom.id };
-        const gateRes = ruleLandingGateForRoom(targetRoom, agent, scopeRes?.insideRel || []);
-        if (gateRes) return { ...gateRes, roomId: targetRoom.id };
       }
     },
   ];
@@ -2073,17 +2059,114 @@ export function apply(ctx, config = {}) {
       }
       const self = selfNameOf(agent);
       const myAsg = room.assignments.get(ownerKey(seatNameFor(room, agent)));
-      const roleText = isLeaderOf(room, agent) ? 'leader' : (myAsg?.role === 'admin' ? 'admin 管理员（只管理协调不干活）' : (myAsg?.role === 'reviewer' ? '普通成员-审查' : '普通成员'));
-      const header = `\n（当前已开启大厅：${room.title} [ID=${room.id}]；你的角色模板：${roleText}；落码闸：${room.gateEnabled ? '开启' : '关闭'}；受控目录：${room.gatedPrefixes.join(', ') || '无'}；写域限制：${room.enforceScopes ? '开启' : '关闭'}；先回消息：${room.msgBeforeCode ? '开启' : '关闭'}；禁止成员终端：${room.denyMemberTerminal ? '开启' : '关闭'}）\n`;
+      const roleText = isLeaderOf(room, agent) ? 'leader' : '普通成员（禁全员广播）';
+      const header = `\n（当前已开启大厅：${room.title} [ID=${room.id}]；你的角色模板：${roleText}；写域限制：${room.enforceScopes ? '开启' : '关闭'}；禁止成员终端：${room.denyMemberTerminal ? '开启' : '关闭'}）\n`;
       let org = '';
-      if (myAsg) org += `\n[你的席位] 名字：${myAsg.name || self}；角色：${myAsg.role}；职责：${myAsg.duty || '未填写'}；写域：${myAsg.files.join('、') || (myAsg.role === 'admin' ? '管理员不写代码' : '未分配')}\n`;
+      if (myAsg) org += `\n[你的席位] 名字：${myAsg.name || self}；角色：成员；职责：${myAsg.duty || '未填写'}；写域：${myAsg.files.join('、') || '未分配'}\n`;
       const others = [...room.assignments.values()].filter((a) => norm(a.name) !== norm(self) && ownerKey(a.name) !== bucketKeyForAgent(room, agent.id));
       if (others.length) {
-        org += `\n[本厅席位分工]\n${others.map((a) => `- ${a.name} [${a.role === 'admin' ? '管理员' : (a.role === 'reviewer' ? '成员·审查' : '成员')}]：${a.duty || '未说明'}${a.role === 'admin' ? '（只协调/巡检不写代码）' : `；负责=${a.files.join('、') || '未分配'}`}`).join('\n')}\n`;
+        org += `\n[本厅席位分工]\n${others.map((a) => `- ${a.name}：${a.duty || '未说明'}；负责=${a.files.join('、') || '未分配'}`).join('\n')}\n`;
       }
       return base + header + org + (extra ? `\n\n[本团队自定义规则]\n${extra}\n` : '') + pendingNotice(agent.id);
     },
   }), 'agent-hall.prompt');
+
+  // ==================== 内置纯代码状态机器人（无 LLM、无定时器/轮询，替代旧管理员监视） ====================
+  // Host `subagent/end` is the single authoritative lifecycle edge emitted when a child activation settles,
+  // carrying { runId, id, parentSessionId, stopReason, lastAssistantMessage }.
+  // Robot policy (user-mandated 2026-12-30):
+  //   - Manages ONLY members explicitly bound to this hall via `hall_join` (`bindings` + seat in `assignments`,
+  //     i.e. `isMemberOfHall`). Other subagents (unjoined candidates, external auditors, removed seats) are NEVER touched:
+  //     no robot alerts AND their native host settlement notices pass through untouched to leader.
+  //   - Only reports `error` and `max-tokens` for members of an enabled hall.
+  //   - Writes one system notice into the hall log (visible in panel, kind='system' so nobody owes a reply)
+  //     and wakes `leader` ONCE with a clean Chinese summary.
+  //   - Native host `subagent-settled` notices coming from that hall's members to its leader are suppressed
+  //     in `agent/inbox/inserted` (and pre-step fallback) so leader never gets duplicate English settlement notices.
+  //   - `completed` / `aborted` / `refusal` produce ZERO notifications and ZERO LLM calls for leader.
+
+  const reportedBotRuns = new Set();
+  const MAX_BOT_RUN_CACHE = 10000;
+
+  // Robot manages members via THE SAME isMemberOfHall predicate (resolved from persisted bindings on disk), so
+  // robot alerts, native-notice suppression, delivery and guards can NEVER disagree about who is a member.
+  function findEnabledHallForMemberSession(childId, _parentSessionId) {
+    if (!childId) return null;
+    const b = bindings.get(childId);
+    if (!b || !b.roomId) return null;
+    const r = rooms.get(b.roomId);
+    if (r && isMemberOfHall(r, childId)) return { room: r, isMember: true };
+    return null;
+  }
+
+  function isHallMemberSettlementForLeader(agent, message) {
+    if (!agent || !message?.source || message.source.kind !== 'subagent-settled') return false;
+    const senderId = message.source.senderSessionId;
+    if (!senderId) return false;
+    // Cover ALL enabled halls owned by this leader (both default hall AND standalone halls), so leader never
+    // receives duplicate native English notices for members of ANY hall managed by the robot.
+    for (const r of rooms.values()) {
+      if (!r.enabled || !isLeaderOf(r, agent)) continue;
+      if (senderId === r.rootId) continue;
+      if (isMemberOfHall(r, senderId)) return true;
+    }
+    return false;
+  }
+
+  if (typeof ctx.on === 'function') {
+    // Built-in robot: alert leader on error / max-tokens only.
+    ctx.on('subagent/end', (info) => {
+      if (!info || (info.stopReason !== 'error' && info.stopReason !== 'max-tokens')) return;
+      const runKey = String(info.runId || `${info.id}:${Date.now()}`);
+      if (reportedBotRuns.has(runKey)) return;
+      const match = findEnabledHallForMemberSession(info.id, info.parentSessionId);
+      if (!match || !match.isMember) return;
+      const { room } = match;
+      if (!room.rootId || !rooms.has(room.id) || room.enabled !== true) return;
+
+      reportedBotRuns.add(runKey);
+      if (reportedBotRuns.size > MAX_BOT_RUN_CACHE) {
+        const oldest = reportedBotRuns.values().next().value;
+        if (oldest !== undefined) reportedBotRuns.delete(oldest);
+      }
+
+      const bInfo = bindings.get(info.id);
+      const memberName = (bInfo?.roomId === room.id && bInfo.seatName) ? bInfo.seatName : (idDisplayName(room, info.id) || String(info.id).slice(0, 12));
+      const reasonText = info.stopReason === 'max-tokens' ? '超长截断（max-tokens，输出达到上限未完成）' : '报错失败（error）';
+      let detail = '';
+      if (Array.isArray(info.lastAssistantMessage) && info.lastAssistantMessage.length) {
+        const lastText = info.lastAssistantMessage.map((b) => (b && b.type === 'text' ? String(b.text || '') : '')).join('').trim();
+        if (lastText) detail = ` 最后输出摘要：${lastText.slice(0, 150)}${lastText.length > 150 ? '…' : ''}`;
+      }
+      const logText = `【机器人提醒】成员「${memberName}」${reasonText}退出。${detail}`.trim();
+      // Persist in hall log as system notice (does not trigger member replies)
+      addMessage(room, { from: '大厅机器人', fromRole: 'system', to: 'lead', kind: 'system', text: logText, toNames: ['lead'] });
+      // Wake leader once with a clear robot alert (not a subagent-settled source, so not filtered below)
+      const wakeJson = JSON.stringify({ hall: room.id, to: memberName, kind: 'chat', message: '你的后续任务指令' });
+      const wakeText = `[大厅机器人 · 成员异常报警] ${logText}\n你可以用 hall_inbox 查看大厅上下文（参数示例：{"hall":"${room.id}","limit":10}），或在大厅给该成员发新任务唤醒它继续（hall_say 参数 JSON 示例：${wakeJson}）。`;
+      deliver(room, room.rootId, wakeText).catch((err) => {
+        ctx.logger.warn('[agent-hall] robot failed to notify leader: ' + String(err?.message || err));
+      });
+    });
+
+    // Suppress native per-member settlement notices to hall leader (replaced by the robot's clean policy above).
+    // Host `agentEvents(ctx, agent)` injects `{ ...payload, agent }` into every `agent/*` event (including
+    // `agent/inbox/inserted` and `agent/pre-step`), and `agent.inbox.remove(id)` is the official API for
+    // withdrawing an unconsumed inbox message (same pattern used by host `dsh-cua` and `dsh-goal-round-driver`).
+    ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+      if (!agent || !isHallMemberSettlementForLeader(agent, message)) return;
+      try { agent.inbox.remove(message.id); } catch {}
+    });
+    ctx.on('agent/pre-step', async ({ agent, messages }, next) => {
+      const decision = await next();
+      if (decision.kind === 'reject') return decision;
+      if (!messages.some((m) => isHallMemberSettlementForLeader(agent, m))) return decision;
+      const kept = decision.messages.filter((m) => !isHallMemberSettlementForLeader(agent, m));
+      const substantive = kept.filter((m) => m.source?.kind !== 'runtime-context');
+      if (substantive.length === 0) return { kind: 'reject' };
+      return { ...decision, messages: kept };
+    });
+  }
 
   // ==================== 工具 ====================
 
@@ -2096,7 +2179,7 @@ export function apply(ctx, config = {}) {
     const ds = [];
     const requireEnabledRoom = (room) => {
       if (!room) throw new Error('本对话尚未开启交流大厅（请由 leader 用 hall_assign 分配席位自动开启、或 hall_config 开启、或 boss 在面板点击「开启大厅」）');
-      if (!room.enabled) throw new Error(`大厅「${room.title}」当前未开启（enabled=false）。请用 hall_config({ hall: "${room.id}", enabled: true }) 开启后再使用`);
+      if (!room.enabled) throw new Error(`大厅「${room.title}」当前未开启。请调用 hall_config 开启后再使用，参数 JSON：{"hall":"${room.id}","enabled":true}`);
       return room;
     };
     const canEnter = (room, agent) => {
@@ -2105,24 +2188,20 @@ export function apply(ctx, config = {}) {
 
     ds.push(ctx.tools.register(makeTool({
       name: 'hall_say',
-      description: '在大厅发言并可靠投递唤醒对方（子代理统一走 queue 持久队列）。to="*" 发本厅全员，to="<成员名>" 定向发送。回复用 reply_to 消除你自己的待回项。审查用 kind="verdict" decision="pass" 签发通行证（单证有效策略：签发新证会自动作废本厅其它未撤销旧证）。',
+      description: '在大厅发言并可靠投递唤醒对方（按 JSON 对象传参，子代理统一走 queue 持久队列）。to 传成员名（如 lead 或某成员名）定向发给对方——回复谁就 to 谁，不强制回给 lead；普通成员必须指定 to，禁止全员广播（to 传 "*" 或省略均报错）；只有 leader 可传 "*" 发全员。reply_to 可选传被回应的消息编号。',
       parameters: {
         hall: { type: 'string', description: '目标大厅 ID 或名称（建议传 ID）。' },
-        to: { type: 'string', description: '接收人："*"（默认）或成员名。' },
-        kind: { type: 'string', enum: ['chat', 'question', 'proposal', 'verdict', 'report'], description: '消息类别，默认 chat。' },
+        to: { type: 'string', description: '接收人成员名（如 lead 或某成员名）；只有 leader 可传 "*" 发全员，普通成员必填成员名。' },
+        kind: { type: 'string', enum: ['chat', 'question', 'proposal', 'report'], description: '消息类别，默认 chat。' },
         message: { type: 'string', required: true, description: '发言正文（不超过 20000 字符）。' },
-        decision: { type: 'string', enum: ['pass', 'reject', 'hold'], description: 'kind="verdict" 时必填。' },
-        scope_files: { ...STR_ARR, description: '通行证授权范围（相对大厅目录的路径/目录前缀，如 "src"；传 ["."] 表示放行整个大厅目录树，慎用）。' },
-        owners: { ...STR_ARR, description: '允许使用通行证的成员名列表；留空或不传表示全厅所有成员通用（建议定向授权时显式填写成员名）。' },
-        permit_minutes: { type: 'integer', description: '通行证有效分钟数，范围 1-720，默认 60。' },
-        reply_to: { type: 'integer', description: '回复的消息编号 #seq（正整数，只能消除你自己的待回项）。' },
+        reply_to: { type: 'integer', description: '回复的消息编号 #seq（正整数，引用本厅已存在的消息编号即可，不强制要求未回）。' },
       },
       output: objOut({
         seq: { type: 'integer' }, deliveredTo: STR_ARR, remainingPending: { type: 'integer' },
-        permitId: { type: 'string' }, permitSummary: { type: 'string' }, failed: STR_ARR,
+        failed: STR_ARR, offlineSeats: STR_ARR,
       }, ['seq', 'deliveredTo', 'remainingPending'], (v) =>
         `大厅消息 #${v.seq} 已落盘发布，已投递: ${v.deliveredTo.join(', ') || '(无)'}` +
-        (v.permitId ? `；通行证 ${v.permitId} 已生效（${v.permitSummary || ''}）` : '') + `；你还剩 ${v.remainingPending} 条未回复` +
+        (v.offlineSeats?.length ? `；离线席位（消息已记入大厅记录，成员上线后可见，当前未实时唤醒）: ${v.offlineSeats.join(', ')}` : '') +
         (v.failed?.length ? `；投递失败（消息已持久保存在大厅记录）：${v.failed.join('；')}` : '')),
       async execute(args, exec) {
         const sender = exec.agent;
@@ -2130,7 +2209,6 @@ export function apply(ctx, config = {}) {
         const text = String(args.message || '').trim();
         if (!text) throw new Error('发言内容不能为空');
         if (text.length > MAX_TEXT) throw new Error(`单条消息不能超过 ${MAX_TEXT} 字符`);
-        if (args.permit_minutes !== undefined) requireIntRange(args.permit_minutes, 1, 720, 'permit_minutes');
         if (args.reply_to !== undefined) requireIntRange(args.reply_to, 1, Number.MAX_SAFE_INTEGER, 'reply_to');
 
         const room = requireEnabledRoom(args.hall ? findRoom(args.hall) : roomOf(sender));
@@ -2138,94 +2216,43 @@ export function apply(ctx, config = {}) {
 
         const fromRole = roleInRoom(room, sender);
         const fromName = fromRole === 'lead' ? 'lead' : seatNameFor(room, sender) || selfNameOf(sender);
+        const isSenderLeader = isLeaderOf(room, sender) || fromRole === 'lead';
+        const rawTo = args.to === undefined || args.to === null ? '' : String(args.to).trim();
+        if (!isSenderLeader) {
+          if (!rawTo) throw new Error('成员发言必须指定接收人 to（成员名，禁止全员广播）');
+          if (rawTo.split(',').map((s) => s.trim()).includes('*')) {
+            throw new Error('成员发言必须指定接收人 to（成员名，禁止全员广播）');
+          }
+        }
         const kind = args.kind || 'chat';
-        if (kind === 'verdict' && fromRole !== 'reviewer') {
-          throw new Error(`只有审查席位（当前绑定在本厅的 reviewer）可以发布 verdict（你的身份是 ${fromRole}）`);
-        }
-        if (args.reply_to !== undefined && !owesReply(room, sender.id, args.reply_to)) {
-          throw new Error(`消息 #${args.reply_to} 不在你的待回复队列里（当前指定大厅：${room.title}；若消息在其他厅，请传那个厅的 hall ID）`);
+        if (args.reply_to !== undefined && !findMessageBySeq(room, args.reply_to)) {
+          throw new Error(`被回复的消息 #${args.reply_to} 在本大厅「${room.title}」中不存在（reply_to 请填本厅已存在的消息编号）`);
         }
 
-        let to = String(args.to || '*').trim() || '*';
-        let permitId;
-        let permitSummary = '';
-        let verdictTargets;
+        const to = rawTo || '*';
+        const resolved = await resolveTargets(room, to, sender.id);
 
-        // WAL ordering for permits:
-        // `settings.json` is the SOLE permit authority; `messages.jsonl` is the audit log.
-        // 1. Append the verdict message (carrying pre-assigned `permitId`) to `messages.jsonl` FIRST (fsync).
-        //    - If this throws: NOTHING changed in permits or memory -> fail fast.
-        // 2. Commit the permit into `settings.json` SECOND (`commitSettings` single atomic rename).
-        //    - If this throws: permit is NOT in `settings.json`, so guards NEVER honor it even though a log line
-        //      mentions that `permitId` (a log mention without an authority entry has ZERO power).
-        let verdictPlan = null;
-        let nextPermitId = '';
-        if (kind === 'verdict') {
-          const decision = args.decision;
-          if (decision !== 'pass' && decision !== 'reject' && decision !== 'hold') {
-            throw new Error('verdict 必须显式给出 decision（pass / reject / hold）');
-          }
-          to = '*';
-          verdictTargets = await resolveTargets(room, to, sender.id);
-          if (decision === 'pass') {
-            if (room.settingsDamaged) throw new Error('settings.json 当前损坏，请先用 hall_config({ reset: true }) 修复后再签发通行证');
-            const requested = Array.isArray(args.scope_files) ? args.scope_files : [];
-            if (!requested.length) throw new Error('审查通过必须提供有效的 scope_files');
-            verdictPlan = {
-              files: requested.map((p) => resolveRoomRelPath(room.dir, p)),
-              ownerList: Array.isArray(args.owners) ? args.owners.map((o) => lastSeg(String(o))).filter(Boolean) : [],
-              minutes: args.permit_minutes ?? 60,
-            };
-            nextPermitId = 'P-' + String(room.permitCounter + 1).padStart(4, '0');
-          }
-        }
-
-        const resolved = verdictTargets || await resolveTargets(room, to, sender.id);
         const msgToWrite = { from: fromName, fromRole, to, kind, text, toNames: resolved.names };
-        if (kind === 'verdict') msgToWrite.decision = args.decision;
-        if (nextPermitId) msgToWrite.permitId = nextPermitId;
         if (args.reply_to !== undefined) msgToWrite.replyTo = args.reply_to;
 
         const full = addMessage(room, msgToWrite);
-        if (verdictPlan) {
-          commitSettings(room, (draft) => {
-            permitId = nextPermitId;
-            draft.permitCounter += 1;
-            draft.permitsDamaged = false;
-            draft.permits.set(permitId, {
-              id: permitId, issuedBy: fromName, files: verdictPlan.files, owners: verdictPlan.ownerList,
-              createdAt: Date.now(), expiresAt: Date.now() + verdictPlan.minutes * 60000, revoked: false,
-            });
-            for (const p of draft.permits.values()) {
-              if (p.id === permitId) continue;
-              if (!p.revoked) { p.revoked = true; p.revokedReason = '新证签发'; }
-            }
-          });
-        }
         const deliveredTo = [];
         const failed = [];
-        const roleLabel = fromRole === 'lead' ? 'leader' : fromRole === 'reviewer' ? 'reviewer' : fromRole === 'admin' ? '管理员' : 'owner';
+        const roleLabel = fromRole === 'lead' ? 'leader' : '成员';
+        // If sender replied to specific message(s), those referenced messages are already addressed -> withdraw their pending inbox notices.
+        if (args.reply_to !== undefined) withdrawDeliveredNotices(sender, room.id, [args.reply_to]);
         for (const tid of resolved.ids) {
           const who = idDisplayName(room, tid);
           try {
-            const replyTag = needsReply(full) ? `\n[回复方式：hall_say hall="${room.id}" to="${fromName}" reply_to=${full.seq} message=你的回答]` : '';
-            await deliver(room, tid, `[交流大厅 · ${room.title} · ${fromName} [${roleLabel}] · 消息 #${full.seq}] ${text}${permitId ? `\n[落码通行证 ${permitId} 已生效]` : ''}${replyTag}`);
+            const replyTag = needsReply(full) ? `\n[如需回复对方，调用 hall_say，参数 JSON：{"hall":"${room.id}","to":"${fromName}","reply_to":${full.seq},"kind":"chat","message":"你的回答"}（不强制回复，回复谁就把 to 填谁）]` : '';
+            await deliver(room, tid, `[交流大厅 · ${room.title} · ${fromName} [${roleLabel}] · 消息 #${full.seq}] ${text}${replyTag}`, full.seq);
             deliveredTo.push(who);
           } catch (err) {
-            failed.push(`${who}: ${String(err?.message || err)}`);
-          }
-        }
-        if (kind === 'verdict' && permitId) {
-          const pObj = room.permits.get(permitId);
-          if (pObj) {
-            const ownerLabel = pObj.owners.length === 0 ? '全厅所有成员通用（ALL）' : `仅限成员 [${pObj.owners.join(', ')}]`;
-            const scopeLabel = pObj.files.includes('.') ? '整个大厅目录树（所有目录，含配置文件）' : pObj.files.join(', ');
-            permitSummary = `使用范围=${ownerLabel}；授权目录=${scopeLabel}`;
-            sysNotice(room, `审查签发通行证 ${permitId}：${permitSummary}`);
+            failed.push(`${who}: ${formatDeliveryError(err)}`);
           }
         }
         const out = { seq: full.seq, deliveredTo, remainingPending: pendingAcrossRooms(sender).length };
-        if (permitId) { out.permitId = permitId; out.permitSummary = permitSummary; }
+        if (resolved.offlineSeats?.length) out.offlineSeats = resolved.offlineSeats;
         if (failed.length) out.failed = failed;
         return out;
       },
@@ -2255,8 +2282,6 @@ export function apply(ctx, config = {}) {
         }
         const slim = (m) => ({
           seq: m.seq, from: m.from, fromRole: m.fromRole, to: m.to, kind: m.kind, text: m.text,
-          ...(m.permitId ? { permitId: m.permitId } : {}),
-          ...(m.decision ? { decision: m.decision } : {}),
           ...(Number.isInteger(m.replyTo) ? { replyTo: m.replyTo } : {}),
         });
         if (args.since_seq !== undefined) {
@@ -2268,15 +2293,21 @@ export function apply(ctx, config = {}) {
             else hi = mid;
           }
           const page = room.messages.slice(lo, lo + limit);
-          return { messages: page.map(slim), hasMore: lo + limit < room.messages.length, nextSinceSeq: page.length ? page[page.length - 1].seq : args.since_seq };
+          const outMsgs = page.map(slim);
+          markHallMessagesRead(exec.agent?.id, room.id, outMsgs.map((m) => m.seq));
+          withdrawDeliveredNotices(exec.agent, room.id, outMsgs.map((m) => m.seq));
+          return { messages: outMsgs, hasMore: lo + limit < room.messages.length, nextSinceSeq: page.length ? page[page.length - 1].seq : args.since_seq };
         }
-        return { messages: room.messages.slice(-limit).map(slim) };
+        const page = room.messages.slice(-limit);
+        markHallMessagesRead(exec.agent?.id, room.id, page.map((m) => m.seq));
+        withdrawDeliveredNotices(exec.agent, room.id, page.map((m) => m.seq));
+        return { messages: page.map(slim) };
       },
     })));
 
     ds.push(ctx.tools.register(makeTool({
       name: 'hall_roster',
-      description: '查看大厅成员名单、权限角色（admin 管理员 / owner 普通成员 / reviewer 审查）与在线状态、待回数。',
+      description: '查看大厅成员名单、席位职责与在线状态。',
       parameters: { hall: { type: 'string', description: '大厅 ID 或名称（可选）。' } },
       output: objOut({ members: { type: 'array', items: { type: 'object' } } }, ['members'],
         (v) => v.members.map((m) => `${m.name} [角色:${m.role}] (${m.status === 'online' ? '在线' : '离线'}, 待回 ${m.pendingCount})`).join('\n') || '(暂无成员)'),
@@ -2291,14 +2322,14 @@ export function apply(ctx, config = {}) {
 
     ds.push(ctx.tools.register(makeTool({
       name: 'hall_inspect',
-      description: '巡检大厅成员与消息健康状态：各席位角色、在线状态、未回消息积压、欠 boss/leader 指令的异常成员、最近守卫拦截情况。供 leader 与管理员模板使用。',
+      description: '巡检大厅成员与消息健康状态：各席位在线状态、消息情况与最近守卫拦截计数。供 leader 与成员查看。',
       parameters: { hall: { type: 'string', description: '大厅 ID 或名称（可选）。' } },
       output: objOut({
         hallId: { type: 'string' }, hallTitle: { type: 'string' }, enabled: { type: 'boolean' },
         summary: { type: 'object' }, members: { type: 'array', items: { type: 'object' } }, anomalies: STR_ARR,
       }, ['hallId', 'hallTitle', 'enabled', 'summary', 'members', 'anomalies'],
         (v) => `大厅「${v.hallTitle}」巡检：${JSON.stringify(v.summary)}\n异常(${v.anomalies.length})：${v.anomalies.join('；') || '无'}\n成员：\n` +
-          v.members.map((m) => `- ${m.name} [${m.role}] ${m.status} 待回=${m.pendingCount} 欠紧急指令=${m.urgentPending}`).join('\n')),
+          v.members.map((m) => `- ${m.name} [${m.role}] ${m.status} 未回消息数=${m.pendingCount} 其中boss/leader=${m.urgentPending}`).join('\n')),
       async execute(args, exec) {
         const room = requireEnabledRoom(args.hall ? findRoom(args.hall) : roomOf(exec.agent));
         canEnter(room, exec.agent);
@@ -2311,11 +2342,11 @@ export function apply(ctx, config = {}) {
           if (urgentItems.length) {
             const oldest = urgentItems[0];
             const ageMin = Math.round((now - (oldest.ts || now)) / 60000);
-            anomalies.push(`成员 ${m.name} 有 ${urgentItems.length} 条 boss/leader 紧急指令未回执（最早 #${oldest.seq}，已等待约 ${ageMin} 分钟）`);
+            anomalies.push(`成员 ${m.name} 有 ${urgentItems.length} 条 boss/leader 消息尚未用 reply_to 回应（最早 #${oldest.seq}，约 ${ageMin} 分钟前；仅供参考，不强制回执）`);
           } else if (m.pendingCount >= 3) {
-            anomalies.push(`成员 ${m.name} 积压了 ${m.pendingCount} 条普通待回消息未处理`);
+            anomalies.push(`成员 ${m.name} 有 ${m.pendingCount} 条定向提问/提案尚未用 reply_to 回应（仅供参考）`);
           }
-          if (m.status !== 'online' && m.pendingCount > 0) anomalies.push(`成员 ${m.name} 当前离线但有 ${m.pendingCount} 条待回消息未消费`);
+          if (m.status !== 'online' && m.pendingCount > 0) anomalies.push(`成员 ${m.name} 当前离线，有 ${m.pendingCount} 条消息记录为未回状态`);
           return { ...m, urgentPending: urgentItems.length };
         });
         const recentBlocks = guardDenialCounts.get(room.id) || 0;
@@ -2324,7 +2355,6 @@ export function apply(ctx, config = {}) {
           hallId: room.id, hallTitle: room.title, enabled: room.enabled,
           summary: {
             seatCount: members.length, onlineCount: members.filter((m) => m.status === 'online').length,
-            adminCount: members.filter((m) => m.role === 'admin').length,
             totalOutstanding: [...room.outstanding.values()].reduce((acc, b) => acc + b.size, 0),
             messageCount: room.messages.length,
             lastSeq: room.messages.length ? room.messages[room.messages.length - 1].seq : 0,
@@ -2335,37 +2365,13 @@ export function apply(ctx, config = {}) {
     })));
 
     ds.push(ctx.tools.register(makeTool({
-      name: 'hall_permit_revoke',
-      description: 'leader 或本厅审查作废大厅当前所有落码通行证。',
-      parameters: { reason: { type: 'string', required: true, description: '作废原因。' }, hall: { type: 'string', description: '大厅 ID 或名称。' } },
-      output: objOut({ revoked: { type: 'integer' } }, ['revoked'], (v) => `已作废 ${v.revoked} 张通行证`),
-      async execute(args, exec) {
-        const room = requireEnabledRoom(args.hall ? findRoom(args.hall) : roomOf(exec.agent));
-        canEnter(room, exec.agent);
-        if (!String(args.reason || '').trim()) throw new Error('作废原因不能为空');
-        if (!isLeaderOf(room, exec.agent) && roleInRoom(room, exec.agent) !== 'reviewer') {
-          throw new Error('只有本厅 leader 或当前绑定在本厅的审查可以作废通行证');
-        }
-        let count = 0;
-        commitSettings(room, (draft) => {
-          for (const p of draft.permits.values()) if (!p.revoked) { p.revoked = true; p.revokedReason = args.reason; count++; }
-        });
-        sysNotice(room, `通行证已全部作废（${count} 张）。原因：${args.reason}`);
-        return { revoked: count };
-      },
-    })));
-
-    ds.push(ctx.tools.register(makeTool({
       name: 'hall_config',
-      description: '开启/关闭本厅，或配置大厅目录、审查席位、落码闸、受控目录与规则。只有本厅归属 leader 可调用。',
+      description: '开启/关闭本厅，或配置大厅目录、职责写域开关、终端限制与自定义规则。只有本厅归属 leader 可调用。',
       parameters: {
         hall: { type: 'string', description: '大厅 ID 或名称（不填为本对话默认大厅）。' },
         enabled: { type: 'boolean', description: '开启（true）或关闭（false）本大厅。' },
         dir: { type: 'string', description: '代码根目录。' },
-        reviewer_name: { type: 'string', description: '审查席位名（须已存在且为普通成员角色）。' },
-        gate_enabled: { type: 'boolean', description: '落码闸开关。' },
-        gated_prefixes: STR_ARR,
-        rule_file: { type: 'string' }, deny_terminal: { type: 'boolean' }, msg_before_code: { type: 'boolean' },
+        rule_file: { type: 'string' }, deny_terminal: { type: 'boolean' },
         enforce_scopes: { type: 'boolean' }, rules_text: { type: 'string' }, reset: { type: 'boolean' },
       },
       output: objOut({ summary: { type: 'string' } }, ['summary'], (v) => v.summary),
@@ -2382,10 +2388,6 @@ export function apply(ctx, config = {}) {
           throw new Error(`只有大厅「${room.title}」的归属 leader 可以修改或开启它`);
         }
 
-        let reviewerToSet = '';
-        if (typeof args.reviewer_name === 'string' && args.reviewer_name.trim()) {
-          reviewerToSet = args.reviewer_name.trim();
-        }
         const wantEnable = args.enabled === true || room.enabled;
         const nextDirResolved = args.dir
           ? resolveDirAgainst(cwdOf(exec.agent), args.dir)
@@ -2400,23 +2402,10 @@ export function apply(ctx, config = {}) {
             if (draft.assignments.size === 0 && args.reset !== true) throw new Error('settings.json 损坏且内存席位为空，请确认后传 reset: true 显式重置');
             draft.settingsDamaged = false;
           }
-          if (draft.permitsDamaged) {
-            draft.permits.clear();
-            draft.permitsDamaged = false;
-          }
           draft.dir = nextDirResolved;
           if (draft.enabled && draft.dir) assertHallDir(draft);
-          if (reviewerToSet) promoteReviewerIn(draft.assignments, reviewerToSet);
-          if (typeof args.gate_enabled === 'boolean') draft.gateEnabled = args.gate_enabled;
           if (typeof args.deny_terminal === 'boolean') draft.denyMemberTerminal = args.deny_terminal;
-          if (typeof args.msg_before_code === 'boolean') draft.msgBeforeCode = args.msg_before_code;
           if (typeof args.enforce_scopes === 'boolean') draft.enforceScopes = args.enforce_scopes;
-          if (Array.isArray(args.gated_prefixes)) {
-            draft.gatedPrefixes = args.gated_prefixes.map((x) => {
-              const raw = String(x).trim();
-              return raw === '.' || raw === './' ? '.' : raw;
-            }).filter(Boolean);
-          }
           if (args.rule_file !== undefined) draft.ruleFile = String(args.rule_file || '').trim();
           if (args.rules_text !== undefined) draft.rulesText = String(args.rules_text);
         });
@@ -2425,13 +2414,13 @@ export function apply(ctx, config = {}) {
         }
 
         sysNotice(room, `${room.enabled ? '已开启/更新' : '已关闭'}大厅「${room.title}」配置`);
-        return { summary: `大厅「${room.title}」(ID=${room.id}) 已更新并${room.enabled ? '开启' : '关闭'}：目录=${room.dir}，审查=${reviewerNameOf(room.assignments)}，落码闸=${room.gateEnabled}，受控=${room.gatedPrefixes.join(', ') || '无'}` };
+        return { summary: `大厅「${room.title}」(ID=${room.id}) 已更新并${room.enabled ? '开启' : '关闭'}：目录=${room.dir}，职责写域=${room.enforceScopes ? '开启' : '关闭'}，禁止成员终端=${room.denyMemberTerminal ? '是' : '否'}` };
       },
     })));
 
     ds.push(ctx.tools.register(makeTool({
       name: 'hall_join',
-      description: '成员报到接入已开启的大厅（单一归属绑定）。已有席位的角色与 files 写域保持 leader 配置不变。本厅 leader 返回 role="lead"。',
+      description: '成员报到接入已开启的大厅（严格派席制：必须由 leader 先用 hall_assign 分配同名席位才能报到，未分配席位会拒绝加入）。报到后角色与 files 写域保持 leader 配置不变，可选 duty 用于更新职责说明。本厅 leader 返回的 role 为 "lead"。',
       parameters: { hall: { type: 'string' }, duty: { type: 'string' } },
       output: objOut({
         hallId: { type: 'string' }, hallTitle: { type: 'string' }, name: { type: 'string' },
@@ -2441,7 +2430,17 @@ export function apply(ctx, config = {}) {
       async execute(args, exec) {
         const agent = exec.agent;
         if (!agent) throw new Error('hall_join 需要 agent 上下文');
-        const room = requireEnabledRoom(args.hall ? findRoom(args.hall) : roomOf(agent));
+        let targetRoom = args.hall ? findRoom(args.hall) : roomOf(agent);
+        // Per-seat fallback when hall param omitted and default roomOf did not land on the hall holding this member's seat:
+        // if exactly ONE enabled hall in this agent's root tree holds a seat for selfNameOf(agent) (and it isn't bound elsewhere), join THAT hall.
+        const selfSeatName = selfNameOf(agent);
+        if (!args.hall && (!targetRoom || !targetRoom.assignments.has(ownerKey(selfSeatName)))) {
+          const rootId = rootOf(agent)?.id || agent.id;
+          const b = bindings.get(agent.id);
+          const holders = [...rooms.values()].filter((r) => r.enabled && r.rootId === rootId && r.assignments.has(ownerKey(selfSeatName)) && (!b?.roomId || b.roomId === r.id));
+          if (holders.length === 1) targetRoom = holders[0];
+        }
+        const room = requireEnabledRoom(targetRoom);
         canEnter(room, agent);
         if (isLeaderOf(room, agent)) {
           return {
@@ -2449,7 +2448,13 @@ export function apply(ctx, config = {}) {
             peers: [...room.assignments.values()].map((a) => `${a.name} [${a.role}] 职责=${a.duty}`),
           };
         }
-        const seat = buildJoinSeat(room, { name: selfNameOf(agent), duty: args.duty });
+        const prevSeat = room.assignments.get(ownerKey(selfSeatName));
+        if (!prevSeat) {
+          const assignExample = JSON.stringify({ hall: room.id, seats: [{ name: selfSeatName, role: 'owner', files: ['src'] }] });
+          throw new Error(`严格派席制：你尚未在大厅「${room.title}」中分配席位（成员名 "${selfSeatName}" 不在席位表中），不能自行报到加入。请让 leader 用 hall_assign 为你分配席位（参数 JSON 示例：${assignExample}）后再调用 hall_join。`);
+        }
+        const seat = serializeSeat(prevSeat);
+        if (typeof args.duty === 'string' && args.duty.trim()) seat.duty = args.duty.trim();
         const name = seat.name;
         commitSettings(room, (draft) => {
           draft.assignments.set(norm(seat.name), seat);
@@ -2457,18 +2462,16 @@ export function apply(ctx, config = {}) {
           mutateBindings: (draftBindings) => { bindAgentToSeatInDraft(draftBindings, agent, room, name); },
         });
 
-        // NOTE: switching halls NEVER mutates other halls' `assignments`. Current
-        // membership lives ONLY in `bindings`; reviewer privilege is derived via
-        // `currentBoundHallId` (so it stops applying in the old hall immediately);
-        // guard rules still protect every enabled hall of this rootId via
-        // `relatedRoomsForAgent`, and unpaid obligations stay owed in old halls.
+        // Joining binds this agent to THIS hall in `bindings` and leaves every other hall's `assignments` untouched.
+        // Once bound, isMemberOfHall recognizes it only as a member of THIS hall (never poached by同名 seats in other halls).
         sysNotice(room, `成员报到接入：${name} [${seat.role}]`);
-        const owed = relatedRoomsForAgent(agent).reduce((acc, r) => acc + pendingList(r, agent.id).filter((x) => priorityOf(x) <= 1).length, 0);
+        const readSet = readMessagesByAgent.get(agent.id);
+        const unreadCount = pendingAcrossRooms(agent).filter((x) => !readSet?.has(`${x.room.id}:${x.msg.seq}`)).length;
         return {
           hallId: room.id, hallTitle: room.title, name, role: seat.role,
           peers: [
             ...[...room.assignments.values()].filter((a) => norm(a.name) !== norm(name)).map((a) => `${a.name} [${a.role}] 职责=${a.duty} 范围=${a.files.join('、') || '-'}`),
-            ...(owed > 0 ? [`[提醒] 你仍有 ${owed} 条未回执的 boss/leader 指令，回执前优先级锁不会解除`] : []),
+            ...(unreadCount > 0 ? [`[提示] 大厅里有 ${unreadCount} 条你还没读的成员发言，可用 hall_inbox 查看（不强制回执，不影响你正常干活）`] : []),
           ],
         };
       },
@@ -2476,18 +2479,17 @@ export function apply(ctx, config = {}) {
 
     ds.push(ctx.tools.register(makeTool({
       name: 'hall_assign',
-      description: 'Leader 配置本团队大厅席位（默认开启目标大厅；传 enabled: false 可只配置席位而不开启已被关闭的大厅）。管理员用 role:"admin"（或 template:"admin"），只协调与巡检不写代码。',
+      description: 'Leader 配置本团队大厅普通成员席位（默认开启目标大厅；传 enabled: false 可只配置席位而不开启已被关闭的大厅）。席位角色固定为 owner（普通成员），管理员角色已取消。',
       parameters: {
         hall: { type: 'string' }, new_hall: { type: 'boolean' }, dir: { type: 'string' },
         enabled: { type: 'boolean', description: '可选：显式指定大厅开关（true=开启，false=关闭）。不传则默认开启目标大厅。' },
         seats: {
           type: 'array',
           items: {
-            type: 'object', additionalProperties: true,
+            type: 'object', additionalProperties: false,
             properties: {
               name: { type: 'string', description: '成员名（必填）' },
-              role: { type: 'string', enum: ['owner', 'reviewer', 'admin'] },
-              template: { type: 'string', enum: ['member', 'admin'] },
+              role: { type: 'string', enum: ['owner'], description: '可选，固定为 owner（普通成员）。' },
               duty: { type: 'string' }, files: STR_ARR,
             },
           },
@@ -2516,6 +2518,9 @@ export function apply(ctx, config = {}) {
           const hName = String(args.hall || '').trim();
           if (!hName) throw new Error('new_hall: true 时必须提供新大厅名称 hall');
           const prep = prepareStandaloneRoom(hName, { dir: resolvedHallDir || undefined, rootId: exec.agent.id, cwdFallback: sessionCwd });
+          if (prep.existed) {
+            throw new Error(`已存在同名独立大厅「${hName}」(ID=${prep.room.id})，new_hall: true 要求新建；如需往该厅添加/修改席位，请去掉 new_hall 并传 hall: "${prep.room.id}"`);
+          }
           room = prep.room;
         } else if (args.hall) {
           room = findRoom(args.hall);
@@ -2523,8 +2528,8 @@ export function apply(ctx, config = {}) {
           if (!isLeaderOf(room, exec.agent)) throw new Error(`大厅「${room.title}」不属于你（归属 rootId 不符），拒绝越权分配席位`);
         } else {
           room = getExistingDefaultRoom(exec.agent.id);
-          if (!room) room = openRoom(exec.agent, { dir: resolvedHallDir });
-          else if (room.rootId && room.rootId !== exec.agent.id) throw new Error(`大厅「${room.title}」归属其他根会话，不能越权修改`);
+          if (room && room.rootId && room.rootId !== exec.agent.id) throw new Error(`大厅「${room.title}」归属其他根会话，不能越权修改`);
+          // Do NOT openRoom / commitSettings before validating `seats` — invalid seats must leave disk untouched.
         }
 
         const targetHallDir = resolvedHallDir || (room && room.dir ? path.resolve(room.dir) : resolveHallDir('', exec.agent));
@@ -2537,6 +2542,37 @@ export function apply(ctx, config = {}) {
             prepared.push(entry);
             staged.set(norm(entry.name), entry);
           } catch (err) { throw new Error(`seats[${i}] 配置非法：${String(err?.message || err)}`); }
+        }
+        let createdDefaultNow = false;
+        if (!room && !args.new_hall) {
+          // Construct an unstored draft AFTER seat validation; commit atomically once below.
+          room = makeRoom(exec.agent.id, {
+            rootId: exec.agent.id,
+            dir: targetHallDir,
+            title: defaultHallDescriptor(exec.agent.id, targetHallDir).title,
+            standalone: false,
+            enabled: false,
+          });
+          // Restore ONLY historical log (messages + nextSeq) from messages.jsonl without touching settings.json
+          // or inheriting stale assignments — pure read, zero disk side effects, dedupes seq.
+          if (fs.existsSync(room.logFile)) {
+            const bySeq = new Map();
+            for (const line of fs.readFileSync(room.logFile, 'utf8').split(/\r?\n/)) {
+              if (!line.trim()) continue;
+              try {
+                const raw = JSON.parse(line);
+                if (!raw || !Number.isInteger(raw.seq) || raw.seq <= 0 || bySeq.has(raw.seq)) continue;
+                // Reuse the shared pure normalizer (handles from='leader' / 'lead(成员)' and always derives array toNames).
+                const { msg } = canonicalizeLogRecord(raw, room.id, staged, null);
+                bySeq.set(raw.seq, msg);
+              } catch { /* skip unreadable line */ }
+            }
+            const loaded = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+            room.messages = loaded;
+            room.nextSeq = loaded.length ? loaded[loaded.length - 1].seq + 1 : 1;
+            rebuildOutstanding(room);
+          }
+          createdDefaultNow = true;
         }
         const removedSeatsCleared = [];
         for (const k of removeKeys) {
@@ -2556,12 +2592,14 @@ export function apply(ctx, config = {}) {
             if (b.roomId === room.id && removeKeys.has(ownerKey(b.seatName))) draftBindings.delete(aid);
           }
         } : null;
-        if (room.id === undefined || (!rooms.has(room.id) && room.standalone)) {
-          // New standalone room not yet in `rooms`: unified atomic create (commit first, rooms.set on success).
+        if (!rooms.has(room.id)) {
+          // Brand-new room (standalone or default): commit FIRST, register in `rooms` ONLY on success.
+          // Failure cleans up only if the directory did not pre-exist (never deletes existing files).
           persistNewStandaloneRoom(room, mutateSeats, { mutateBindings: mutateRemoveBindings });
         } else {
           commitSettings(room, mutateSeats, { mutateBindings: mutateRemoveBindings });
         }
+        if (createdDefaultNow) loadSessionTitle(exec.agent.id);
 
         sysNotice(room, `${room.enabled ? 'Leader 已开启大厅并配置席位' : 'Leader 已更新大厅席位（大厅当前保持关闭）'}：${prepared.map((s) => `${s.name}(${s.role})`).join('、') || '（仅移除席位）'}` +
           (removedSeatsCleared.length ? `；移除席位并清除其历史待回记录：${removedSeatsCleared.join('、')}（同名席位重新加入后不再追溯这些旧账）` : ''));
@@ -2625,18 +2663,15 @@ export function apply(ctx, config = {}) {
     const live = sessionId ? ctx.agents.get(sessionId) : undefined;
     const rootId = live ? (rootOf(live)?.id || live.id) : (sessionId || '');
     const list = [];
-    if (sessionId) {
-      for (const r of rooms.values()) {
-        if (!r.enabled) continue;
-        // Visibility rule: caller sees halls belonging to ITS root session tree
-        // (`r.rootId === rootId`), plus its current hall. Halls of OTHER root
-        // sessions are NEVER listed (no cross-team title disclosure).
-        const mine = r.id === current?.id || (rootId && r.rootId === rootId);
-        if (!mine) continue;
-        if (!r.standalone && r.rootId !== rootId) continue;
-        list.push({ id: r.id, title: r.title });
-      }
+    // Boss panel sees ALL enabled halls across every team; current team's hall is ordered first in the lobby.
+    for (const r of rooms.values()) {
+      if (r.enabled) list.push({ id: r.id, title: r.title, rootId: r.rootId || '', dir: r.dir || '', seatCount: r.assignments?.size || 0 });
     }
+    list.sort((a, b) => {
+      if (current && a.id === current.id) return -1;
+      if (current && b.id === current.id) return 1;
+      return 0;
+    });
     let candidate = null;
     if (sessionId && !current && rootId) {
       candidate = defaultHallDescriptor(rootId);
@@ -2673,7 +2708,7 @@ export function apply(ctx, config = {}) {
       } catch (err) { writeJson(res, { ok: false, error: String(err?.message || err) }, 500); }
     });
 
-    // Root-scoped SSE stream for the hall LIST (only notifies this session's own root tree).
+    // SSE stream for the hall LIST: notifies all connected boss panels when any enabled hall changes.
     addRoute('/api/agent-hall/events', async (req, res) => {
       const sessionId = new URL(req.url || '/', 'http://dsh.internal').searchParams.get('session') || '';
       const live = sessionId ? ctx.agents.get(sessionId) : undefined;
@@ -2723,9 +2758,8 @@ export function apply(ctx, config = {}) {
           const room = findRoom(String(body.room));
           if (!room) return writeJson(res, { ok: false, error: '大厅不存在' }, 404);
           if (!room.rootId) return writeJson(res, { ok: false, error: `大厅「${room.title}」是无主厅（rootId 缺失），拒绝开启或关闭` }, 400);
-          if (!rootId) return writeJson(res, { ok: false, error: '请携带当前对话 session 以校验大厅归属' }, 400);
-          if (room.rootId !== rootId) {
-            return writeJson(res, { ok: false, error: `该大厅归属另一个根会话团队（${room.rootId}），当前对话无权开关（归属保护）` }, 403);
+          if (!isHumanPanelSessionAllowed(rootId)) {
+            return writeJson(res, { ok: false, error: '开关大厅必须由 boss 面板操作，子代理会话无权开关' }, 403);
           }
           if (enable) {
             const reqDir = body.dir ? resolveDirAgainst(cwdOf(live || ctx.agents.get(room.rootId)), body.dir) : '';
@@ -2755,9 +2789,6 @@ export function apply(ctx, config = {}) {
       const params = new URL(req.url || '/', 'http://dsh.internal').searchParams;
       const room = rooms.get(params.get('room'));
       if (!room || !room.enabled) return writeJson(res, { ok: false, error: '大厅不存在或未开启' }, 404);
-      if (!sessionBelongsToRoom(room, params.get('session'))) {
-        return writeJson(res, { ok: false, error: '缺少当前对话 session 或大厅归属其它会话团队，拒绝订阅（归属保护）' }, 403);
-      }
 
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
@@ -2801,7 +2832,6 @@ export function apply(ctx, config = {}) {
         send('history', room.messages.slice(-HISTORY_TAIL));
       }
       send('roster', rosterOf(room));
-      send('permits', listPermits(room));
       send('meta', metaOf(room));
     });
 
@@ -2811,9 +2841,6 @@ export function apply(ctx, config = {}) {
         const room = rooms.get(url.searchParams.get('room'));
         if (!room) return writeJson(res, { ok: false, error: '大厅不存在' }, 404);
         if (!room.enabled) return writeJson(res, { ok: false, error: '大厅不存在或未开启' }, 404);
-        if (!sessionBelongsToRoom(room, url.searchParams.get('session'))) {
-          return writeJson(res, { ok: false, error: '缺少当前对话 session 或大厅归属其它会话团队，拒绝读取历史（归属保护）' }, 403);
-        }
         const before = Number(url.searchParams.get('before'));
         const hasAfter = url.searchParams.has('after');
         const after = hasAfter ? Number(url.searchParams.get('after')) : NaN;
@@ -2860,23 +2887,35 @@ export function apply(ctx, config = {}) {
         if (body.room) {
           room = findRoom(String(body.room));
           if (!room || !room.enabled) return writeJson(res, { ok: false, error: '指定的大厅不存在或未开启，消息未发送' }, 404);
-          if (!sessionIsRootBossOf(room, body.session)) {
-            return writeJson(res, { ok: false, error: `大厅「${room.title}」只允许归属根会话本人（boss）发言；子代理或外团队 session 不得伪造 boss 指令（归属保护）` }, 403);
+          if (!isHumanPanelSessionAllowed(body.session)) {
+            return writeJson(res, { ok: false, error: '只有人类 boss 面板能以 boss 身份发言（子代理会话不得伪造 boss 指令）' }, 403);
           }
         } else {
           room = getRootRoomForSession(String(body.session || ''));
           if (!room || !room.enabled) return writeJson(res, { ok: false, error: '该对话尚未开启交流大厅，请先点击「开启大厅」' }, 404);
-          if (!sessionIsRootBossOf(room, body.session)) {
-            return writeJson(res, { ok: false, error: '只有归属根会话本人（boss）可以以 boss 身份发言' }, 403);
+          if (!isHumanPanelSessionAllowed(body.session)) {
+            return writeJson(res, { ok: false, error: '只有人类 boss 面板可以以 boss 身份发言（子代理会话不得伪造）' }, 403);
           }
         }
 
+        // DECIDED PRODUCT POLICY (boss confirmed 2026-12-30, do NOT report as pending design decision):
+        //  - `@` tokens preceded by [A-Za-z0-9_.-`] (emails, mid-word identifiers, inline-code ticks) are NOT mentions.
+        //  - UPPERCASE-starting tokens (`@Override`, `@TODO`) are treated as Java annotations/tags and silently ignored.
+        //  - Lowercase/Chinese `@token` not matching any seat in `knownNames`: if NO valid member was mentioned at all,
+        //    reject with HTTP 400 so a typo never turns a private directed message into a broadcast.
+        //  - Chinese tokens are matched by KNOWN SEAT PREFIX first (so `@张三你好` matches member `张三` if such a seat exists).
         const knownNames = new Set(['lead', ...room.assignments.keys()]);
         for (const b of bindings.values()) if (b.roomId === room.id && b.seatName) knownNames.add(ownerKey(b.seatName));
 
         const rawTokens = [];
-        for (const m of text.matchAll(/(?:^|[^A-Za-z0-9_.\-`])@([A-Za-z0-9][A-Za-z0-9-]{0,31})/g)) rawTokens.push(m[1]);
-        for (const m of text.matchAll(/(?:^|[^A-Za-z0-9_.\-`])@([一-龥]{1,12})/g)) rawTokens.push(m[1]);
+        for (const m of text.matchAll(/(?<![A-Za-z0-9_.\-`])@([A-Za-z0-9][A-Za-z0-9-]{0,31})/g)) rawTokens.push(m[1]);
+        // Match Chinese names against known member names via longest prefix (compatibility for hand-edited
+        // settings.json seats with Chinese names — hall_assign itself only accepts AGENT_NAME_RE English names).
+        for (const m of text.matchAll(/(?<![A-Za-z0-9_.\-`])@([一-龥]{1,12})/g)) {
+          const rawCn = m[1];
+          const knownCn = [...room.assignments.values()].map((a) => a.name).filter((n) => /^[一-龥]+$/.test(n)).sort((a, b) => b.length - a.length).find((n) => rawCn.startsWith(n));
+          rawTokens.push(knownCn || rawCn);
+        }
 
         const atSet = new Set();
         const unknownSet = new Set();
@@ -2901,7 +2940,7 @@ export function apply(ctx, config = {}) {
         const delivered = [];
         const channels = {};
         const failed = [];
-        const msgToAgent = `【boss 指令 · 最高优先级 · 大厅「${room.title}」消息 #${full.seq}】\n请优先处理 boss 的要求。完成后用 hall_say(hall="${room.id}", to="lead", reply_to=${full.seq}, kind="report", message="执行结果") 回执；大厅面板会实时展示给 boss 看。\n\nboss 原话：\n${text}`;
+        const msgToAgent = `【boss 在大厅面板的发言 · 大厅「${room.title}」消息 #${full.seq}】\nboss 原话如下。需要执行就执行；如需回复 boss 直接在本厅 hall_say 发消息（面板会展示给 boss），回复谁由你决定，不强制回给 lead 或任何人。\n\nboss 原话：\n${text}`;
 
         const stopIntent = /^\s*(?:请)?(?:立即)?(?:停止|停下|停手|先别动|立即中止)(?:[！!，,。\s：:]|$)/.test(text)
           && !/(?:不要|别|不用|勿|莫)\s*(?:停止|停下|停手|中止)/.test(text);
@@ -2915,10 +2954,10 @@ export function apply(ctx, config = {}) {
                 try { ctx.subagents.interrupt(tid, { kind: 'ancestor', agent: leader }); } catch {}
               }
             }
-            const res2 = await deliver(room, tid, msgToAgent);
+            const res2 = await deliver(room, tid, msgToAgent, full.seq);
             delivered.push(who);
             channels[who] = res2?.mode || 'queued';
-          } catch (err) { failed.push(`${who}: ${String(err?.message || err)}`); }
+          } catch (err) { failed.push(`${who}: ${formatDeliveryError(err)}`); }
         }
         return writeJson(res, { ok: true, seq: full.seq, delivered, failed, channels, ...(unknownMentions.length ? { unknownMentions } : {}) });
       } catch (err) {
@@ -2957,7 +2996,7 @@ export function apply(ctx, config = {}) {
       },
       templates: () => ({
         ...JSON.parse(JSON.stringify(TEMPLATES)),
-        roleMap: Object.fromEntries(['user', 'lead', 'admin', 'reviewer', 'owner'].map((r) => [r, templateOfRole(r)])),
+        roleMap: Object.fromEntries(['user', 'lead', 'owner'].map((r) => [r, templateOfRole(r)])),
       }),
       createHall: async (opts) => {
         const o = opts || {};
@@ -2982,12 +3021,10 @@ export function apply(ctx, config = {}) {
         return {
           id: r.id, title: r.title, dir: r.dir, enabled: r.enabled,
           settings: {
-            enabled: r.enabled, rootId: r.rootId || '', dir: r.dir, reviewerName: reviewerNameOf(r.assignments),
-            gateEnabled: r.gateEnabled, denyMemberTerminal: r.denyMemberTerminal, msgBeforeCode: r.msgBeforeCode,
-            enforceScopes: r.enforceScopes, gatedPrefixes: r.gatedPrefixes, ruleFile: r.ruleFile,
+            enabled: r.enabled, rootId: r.rootId || '', dir: r.dir, denyMemberTerminal: r.denyMemberTerminal,
+            enforceScopes: r.enforceScopes, ruleFile: r.ruleFile,
           },
           roster: rosterOf(r),
-          permits: listPermits(r),
         };
       },
       setSeats: (hallRef, seats, { rootId, enable = false } = {}) => {
@@ -3014,8 +3051,6 @@ export function apply(ctx, config = {}) {
         const nextDir = opts.dir ? resolveDirAgainst(cwdOf(ctx.agents.get(r.rootId)), opts.dir) : '';
         commitSettings(r, (draft) => {
           if (nextDir) draft.dir = nextDir;
-          if (opts.gateEnabled !== undefined) draft.gateEnabled = Boolean(opts.gateEnabled);
-          if (opts.gatedPrefixes !== undefined) draft.gatedPrefixes = Array.isArray(opts.gatedPrefixes) ? [...opts.gatedPrefixes] : [];
           if (opts.ruleFile !== undefined) draft.ruleFile = String(opts.ruleFile || '');
           if (opts.rulesText !== undefined) draft.rulesText = String(opts.rulesText || '');
         });
@@ -3036,10 +3071,10 @@ export function apply(ctx, config = {}) {
         for (const tid of resolved.ids) {
           const display = idDisplayName(r, tid);
           try {
-            const out = await deliver(r, tid, `[交流大厅 · ${r.title} · ${from} [system] 消息 #${full.seq}] ${text}`);
+            const out = await deliver(r, tid, `[交流大厅 · ${r.title} · ${from} [system] 消息 #${full.seq}] ${text}`, full.seq);
             delivered.push(display);
             channels[display] = out?.mode || 'queued';
-          } catch (err) { failed.push(`${display}: ${String(err?.message || err)}`); }
+          } catch (err) { failed.push(`${display}: ${formatDeliveryError(err)}`); }
         }
         return { seq: full.seq, delivered, channels, ...(failed.length ? { failed } : {}) };
       },

@@ -17,7 +17,7 @@
   "bugs": {
     "url": "https://github.com/yuanke99/dsh-agent-hall/issues"
   },
-  "description": "按需开启的团队交流大厅：默认不开启任何项目大厅（零打扰），由 leader 或 boss 显式开启；四模板权限（boss/leader/管理员/普通成员）、严格会话树归属、持久队列投递与断线补洞、审查通行证与职责写域。",
+  "description": "按需开启的团队交流大厅：默认不开启任何项目大厅（零打扰），由 leader 或 boss 显式开启；boss/leader/普通成员三角色、内置异常报警机器人、成员点对点交流（禁成员全员广播、不强制回执）、严格会话树归属与职责写域。",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

@@ -9,11 +9,18 @@ window.__ModuleLoader__.load({
 
     const zh = {
       'panel': '交流大厅',
-      'panel.subtitle': '团队实时协作大厅：由 leader 或 boss 开启后，按权限模板安排成员、管理员与审查席位。',
+      'panel.subtitle': '团队实时协作大厅：由 leader 或 boss 开启后，安排普通成员席位，点对点交流。',
       'room.pick': '选择已开启的大厅',
-      'room.none': '（暂无已开启的大厅）',
-      'room.closed': '当前对话尚未开启交流大厅',
-      'room.closedHint': '未开启的项目不会加载大厅规则或限制。开启后由 leader 通过 hall_assign 按模板分配成员（普通成员 / 管理员 / 审查），你也可以让 leader 直接帮你开启。',
+      'lobby.title': '选择要进入的交流大厅',
+      'lobby.subtitle': '这里列出当前所有已开启的交流大厅，点击卡片进入聊天。你也可以开启本对话专属的交流大厅。',
+      'lobby.back': '← 大厅列表',
+      'lobby.enter': '进入大厅 →',
+      'lobby.dirLabel': '目录：',
+      'lobby.seatCount': '{n} 个席位',
+      'lobby.openCurrentTitle': '本对话的交流大厅（当前未开启）',
+      'lobby.openCurrentDesc': '点击开启本对话专属大厅，由 leader 或你在大厅内分配成员席位。',
+      'lobby.emptyTitle': '当前还没有已开启的交流大厅',
+      'lobby.emptyDesc': '点击下方按钮开启本对话的交流大厅，或让某个项目的 leader 通过 hall_assign 开启。',
       'room.openBtn': '开启本对话的交流大厅',
       'room.opening': '正在开启…',
       'room.closeBtn': '关闭本厅',
@@ -24,11 +31,8 @@ window.__ModuleLoader__.load({
       'members.label': '成员：',
       'members.empty': '（暂无席位，请 leader 用 hall_assign 分配）',
       'member.fill': '点击填入 @',
-      'member.admin': '管理员',
-      'member.reviewer': '审查',
-      'permits.active': '有效通行证：',
       'list.new': '有新消息 ↓',
-      'composer.hint': '直接发送给本厅全员；写 @成员名 定向发送。管理员只负责协调巡检，普通成员负责执行。',
+      'composer.hint': '直接发送给本厅全员；写 @成员名 定向发送。成员之间点对点定向沟通。',
       'composer.placeholder': '输入消息……（Enter 发送，Shift+Enter 换行）',
       'send': '发送',
       'send.sending': '发送中…',
@@ -41,34 +45,31 @@ window.__ModuleLoader__.load({
       'kind.chat': '交流',
       'kind.question': '提问',
       'kind.proposal': '提案',
-      'kind.verdict': '审查',
       'kind.report': '汇报',
-      'verdict.pass': '通过',
-      'verdict.reject': '打回',
-      'verdict.hold': '暂缓',
       'send.unknownIgnored': '已投递，未识别的 @ 名字已忽略：',
       'history.more': '加载更早消息',
       'history.scope': '搜索已加载记录',
       'history.loadedCount': '（已加载 {loaded} 条，匹配 {matched} 条）',
       'target.all': '全员',
       'target.leader': 'leader',
-      'role.reviewer': '（审查）',
-      'role.admin': '（管理员）',
       'role.lead': '（leader）',
       'role.boss': '（boss）',
-      'tpl.boss': 'boss 老板',
-      'tpl.lead': 'leader 负责人',
-      'tpl.admin': '管理员 · 协调/通知/巡检',
-      'tpl.member': '普通成员 · 执行',
     };
 
     const en = {
       'panel': 'Discussion Hall',
       'panel.subtitle': 'Team collaboration hall: once opened by leader or boss, seats are assigned by permission template.',
       'room.pick': 'Choose an open hall',
-      'room.none': '(No open halls)',
-      'room.closed': 'Discussion hall is not enabled for this conversation',
-      'room.closedHint': 'Projects without an open hall do not load hall rules or guards. After opening, the leader assigns seats via hall_assign by template (member / admin / reviewer).',
+      'lobby.title': 'Choose a Discussion Hall',
+      'lobby.subtitle': 'All open halls are listed below. Click a card to join its chat, or open a hall for this conversation.',
+      'lobby.back': '← All Halls',
+      'lobby.enter': 'Enter →',
+      'lobby.dirLabel': 'Dir: ',
+      'lobby.seatCount': '{n} seats',
+      'lobby.openCurrentTitle': 'This conversation’s hall (not open)',
+      'lobby.openCurrentDesc': 'Open a dedicated hall for this conversation.',
+      'lobby.emptyTitle': 'No open discussion halls yet',
+      'lobby.emptyDesc': 'Click below to open a hall for this conversation, or ask a project leader to open one.',
       'room.openBtn': 'Open Discussion Hall',
       'room.opening': 'Opening…',
       'room.closeBtn': 'Disable this hall',
@@ -79,11 +80,8 @@ window.__ModuleLoader__.load({
       'members.label': 'Members: ',
       'members.empty': '(No seats yet — leader can assign via hall_assign)',
       'member.fill': 'Click to insert @',
-      'member.admin': 'admin',
-      'member.reviewer': 'reviewer',
-      'permits.active': 'Active permits: ',
       'list.new': 'New messages ↓',
-      'composer.hint': 'Sends to everyone; write @name to address one member. Admins coordinate; members execute.',
+      'composer.hint': 'Sends to everyone; write @name to address one member directly.',
       'composer.placeholder': 'Type here… (Enter sends, Shift+Enter newline)',
       'send': 'Send',
       'send.sending': 'Sending…',
@@ -96,25 +94,15 @@ window.__ModuleLoader__.load({
       'kind.chat': 'Chat',
       'kind.question': 'Question',
       'kind.proposal': 'Proposal',
-      'kind.verdict': 'Verdict',
       'kind.report': 'Report',
-      'verdict.pass': 'Approved',
-      'verdict.reject': 'Rejected',
-      'verdict.hold': 'On hold',
       'send.unknownIgnored': 'Delivered; unknown mentions ignored: ',
       'history.more': 'Load older messages',
       'history.scope': 'Searching loaded history',
       'history.loadedCount': ' (loaded {loaded}, matched {matched})',
       'target.all': 'everyone',
       'target.leader': 'leader',
-      'role.reviewer': ' (reviewer)',
-      'role.admin': ' (admin)',
       'role.lead': ' (leader)',
       'role.boss': ' (boss)',
-      'tpl.boss': 'boss',
-      'tpl.lead': 'leader',
-      'tpl.admin': 'admin · coordinate / inspect',
-      'tpl.member': 'member · execute',
     };
 
     /** Shared icon template (24×24 grid, ink box x/y ∈ [3,21], strokeWidth 1.8, zero transform). */
@@ -153,13 +141,11 @@ window.__ModuleLoader__.load({
     function colorForMember(name, fromRole) {
       if (fromRole === 'user') return { fg: '#60a5fa', bg: 'rgba(96, 165, 250, 0.14)' };
       if (fromRole === 'lead') return { fg: '#fbbf24', bg: 'rgba(251, 191, 36, 0.13)' };
-      if (fromRole === 'admin') return { fg: '#38bdf8', bg: 'rgba(56, 189, 248, 0.13)' };
-      if (fromRole === 'reviewer') return { fg: '#4ade80', bg: 'rgba(74, 222, 128, 0.12)' };
       if (fromRole === 'system') return { fg: '#a1a1aa', bg: 'rgba(161, 161, 170, 0.10)' };
       return MEMBER_PALETTE[hashStr(String(name || '')) % MEMBER_PALETTE.length];
     }
 
-    const KIND_KEY = { user: 'kind.user', chat: 'kind.chat', question: 'kind.question', proposal: 'kind.proposal', verdict: 'kind.verdict', report: 'kind.report' };
+    const KIND_KEY = { user: 'kind.user', chat: 'kind.chat', question: 'kind.question', proposal: 'kind.proposal', report: 'kind.report' };
 
     function fmtTime(ts) {
       const d = new Date(ts);
@@ -188,20 +174,13 @@ window.__ModuleLoader__.load({
       const who = colorForMember(m.from, m.fromRole);
       const isBoss = m.fromRole === 'user';
       let badge = { label: t(KIND_KEY[m.kind] || KIND_KEY.chat), color: 'var(--dsw-alias-label-secondary)', bg: 'var(--dsw-alias-bg-layer-2)' };
-      if (m.kind === 'verdict') {
-        const decision = m.decision || (m.permitId ? 'pass' : 'reject');
-        badge = decision === 'pass' ? { label: t('verdict.pass') + (m.permitId ? ' ' + m.permitId : ''), color: '#4ade80', bg: 'rgba(74,222,128,.14)' }
-          : decision === 'hold' ? { label: t('verdict.hold'), color: '#fbbf24', bg: 'rgba(251,191,36,.14)' }
-          : { label: t('verdict.reject'), color: '#f87171', bg: 'rgba(239,68,68,.14)' };
-      } else if (m.kind === 'proposal') {
+      if (m.kind === 'proposal') {
         badge = { label: t('kind.proposal'), color: '#c084fc', bg: 'rgba(168,85,247,.16)' };
       } else if (m.kind === 'question') {
         badge = { label: t('kind.question'), color: '#eab308', bg: 'rgba(234,179,8,.14)' };
       }
       const roleSuffix = m.fromRole === 'lead' ? t('role.lead')
-        : m.fromRole === 'reviewer' ? t('role.reviewer')
-          : m.fromRole === 'admin' ? t('role.admin')
-            : m.fromRole === 'user' ? t('role.boss') : '';
+        : m.fromRole === 'user' ? t('role.boss') : '';
       const targetLabel = m.to === 'lead' ? t('target.leader') : (m.to === '*' ? t('target.all') : m.to);
 
       return h('div', { className: 'hall-msg' + (isBoss ? ' is-boss' : '') },
@@ -234,7 +213,6 @@ window.__ModuleLoader__.load({
       const [candidate, setCandidate] = useState(null);
       const [messages, setMessages] = useState([]);
       const [roster, setRoster] = useState([]);
-      const [permits, setPermits] = useState([]);
       const [connected, setConnected] = useState(false);
       const [historyReady, setHistoryReady] = useState(false);
       const [hasNewBelow, setHasNewBelow] = useState(false);
@@ -252,7 +230,6 @@ window.__ModuleLoader__.load({
       const listRef = useRef(null);
       // SINGLE source of truth for "stick to bottom": one boolean ref.
       const stickBottomRef = useRef(true);
-      const manualRef = useRef(false);
       const roomIdRef = useRef(roomId);
       roomIdRef.current = roomId;
       const sendSeqRef = useRef(0);
@@ -274,7 +251,7 @@ window.__ModuleLoader__.load({
 
       const currentSessionId = props.resolvedSessionId || '';
 
-      // Load hall list + subscribe to root-scoped global `rooms` SSE events (NO setInterval polling).
+      // Load hall list + subscribe to global `rooms` SSE events (NO setInterval polling).
       useEffect(() => {
         let alive = true;
         const load = async () => {
@@ -286,16 +263,12 @@ window.__ModuleLoader__.load({
             const list = Array.isArray(data.rooms) ? data.rooms : [];
             setRooms(list);
             setCandidate(data.candidate || null);
-            setRoomId((prev) => {
-              if (!manualRef.current && data.currentRoomId) return data.currentRoomId;
-              if (prev && list.some((r) => r.id === prev)) return prev;
-              return data.currentRoomId || '';
-            });
+            // Never auto-jump into a hall chat: stay on the lobby page until the user clicks a hall card.
+            setRoomId((prev) => (prev && list.some((r) => r.id === prev) ? prev : ''));
           } catch (err) {
             if (alive) setSendErr(tRef.current('send.roomsFailed') + String(err?.message || err));
           }
         };
-        manualRef.current = false;
         load();
         const es = new EventSource('/api/agent-hall/events' + (currentSessionId ? '?session=' + encodeURIComponent(currentSessionId) : ''));
         es.onopen = () => { if (alive) load(); }; // resync once on connect / reconnect
@@ -309,7 +282,7 @@ window.__ModuleLoader__.load({
         if (!roomId) {
           knownSeqsRef.current = new Set();
           mergeAndTrackRef.current = null;
-          setMessages([]); setRoster([]); setPermits([]); setHistoryReady(false);
+          setMessages([]); setRoster([]); setHistoryReady(false);
           return undefined;
         }
         let active = true;
@@ -321,7 +294,6 @@ window.__ModuleLoader__.load({
         setHasOlder(true);
         setMessages([]);
         setRoster([]);
-        setPermits([]);
         setSendErr('');
         setSendNote('');
 
@@ -346,12 +318,12 @@ window.__ModuleLoader__.load({
         // `cursor` for `/history?after=cursor` is EXCLUSIVE (returns seq > cursor), so the cursor for the
         // smallest possibly-missing seq is `compactedFloor` itself (floor 0 -> after=0 fetches seq=1!).
         const floorLimit = () => Math.max(0, compactedFloor);
-        // Stateless pure check over bounded retained window (<= LOG_KEEP=5000 seqs) — no cursor state to drift.
+        // Pure check over the retained tail window `[compactedFloor + 1, maxKnownSeq)` — walks known seqs
+        // in O(n log n) instead of scanning every integer in `[compactedFloor + 1, maxSeq)` on every frame.
         const hasInternalHole = () => {
-          if (!knownSeqs.size) return false;
-          let maxSeq = 0;
-          for (const s of knownSeqs) if (s > maxSeq) maxSeq = s;
-          for (let q = compactedFloor + 1; q < maxSeq; q += 1) if (!knownSeqs.has(q)) return true;
+          if (knownSeqs.size < 2) return false;
+          const sorted = [...knownSeqs].filter((s) => s > compactedFloor).sort((a, b) => a - b);
+          for (let i = 1; i < sorted.length; i += 1) if (sorted[i] - sorted[i - 1] > 1) return true;
           return false;
         };
         let gapRunning = false;
@@ -359,10 +331,11 @@ window.__ModuleLoader__.load({
         let gapFailed = false; // true after a failed gap pull: DO NOT re-arm until a real external event arrives
 
         // Drain one batch `[cursor, ∞)` via `/history?after=cursor` pages.
+        // Returns true if fully drained (or room inactive), false if the 50-page cap is hit with `hasMore` still true.
         const fetchBatchFrom = async (startSeq) => {
           let cursor = Math.max(startSeq, compactedFloor);
           for (let round = 0; round < 50; round += 1) {
-            if (!active || roomIdRef.current !== rid) return;
+            if (!active || roomIdRef.current !== rid) return true;
             while (knownSeqs.has(cursor + 1)) cursor += 1;
             const res = await fetch('/api/agent-hall/history?room=' + encodeURIComponent(rid) + '&session=' + encodeURIComponent(currentSessionId) + '&after=' + cursor + '&limit=1000', { credentials: 'same-origin' });
             if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -373,20 +346,23 @@ window.__ModuleLoader__.load({
               // `floorSeq` is the global compaction tail boundary, not page progress: only apply it
               // once `[after=cursor, ∞)` is fully drained, never mid-pagination (would skip scattered retained seqs).
               if (Number.isInteger(data.floorSeq) && data.floorSeq >= 0) compactedFloor = Math.max(compactedFloor, data.floorSeq);
-              return;
+              return true;
             }
             if (data.messages.length) {
               const lastSeq = data.messages[data.messages.length - 1].seq;
               if (Number.isInteger(lastSeq) && lastSeq > cursor) cursor = lastSeq;
-            } else return;
+            } else return true;
           }
+          return false;
         };
 
         // Single-flight gap worker — ZERO timers, ZERO self-rescheduling spin:
         //  - Success consumes `pendingFrom` (loop inside `while` handles gaps added during an in-flight fetch).
         //  - Failure clears `pendingFrom` (so post-finally check NEVER re-triggers itself) and sets `gapFailed = true`.
-        //    The gap is resumed ONLY when a genuine external event occurs (`es.onopen` reconnect, new SSE `message`
-        //    frame revealing a newer seq, `history` frame, browser `online`, or window `focus`).
+        //    The gap is resumed ONLY when a genuine external event occurs (`es.onopen` reconnect, a NEW forward jump
+        //    `m.seq > curMax + 1` in SSE `message`, initial `history` frame, browser `online`, or window `focus`).
+        //    Replayed/already-known frames NEVER trigger gap fills, and unfilled holes latch `gapFailed` so busy
+        //    chat traffic cannot trigger repeated bulk `/history` scans.
         const runGapWorker = () => {
           if (gapRunning || gapFailed || pendingFrom === null || !active || roomIdRef.current !== rid) return;
           gapRunning = true;
@@ -396,7 +372,14 @@ window.__ModuleLoader__.load({
                 if (!active || roomIdRef.current !== rid) return;
                 const start = pendingFrom;
                 pendingFrom = null;
-                await fetchBatchFrom(start);
+                const drained = await fetchBatchFrom(start);
+                if (!drained || hasInternalHole()) {
+                  // Hole persists (e.g. >50k messages behind or server-compacted seq that is no longer retrievable):
+                  // latch `gapFailed` so incoming SSE frames NEVER re-trigger a full scan.
+                  pendingFrom = null;
+                  gapFailed = true;
+                  break;
+                }
               }
               gapFailed = false;
             } catch {
@@ -417,11 +400,13 @@ window.__ModuleLoader__.load({
           if (!gapRunning) runGapWorker();
         };
         // Called ONLY by real external events (never from catch/finally): resets failure latch and retries once per event.
-        const resumeFromExternalEvent = () => {
+        // `fromSeq` defaults to `floorLimit()`; fresh forward jumps pass `curMax` (exclusive cursor right before the gap).
+        const resumeFromExternalEvent = (fromSeq) => {
           if (!active || roomIdRef.current !== rid) return;
           if (!hasInternalHole() && !gapFailed) return;
           gapFailed = false;
-          requestGapFill(floorLimit());
+          const base = typeof fromSeq === 'number' ? Math.max(fromSeq, floorLimit()) : floorLimit();
+          requestGapFill(base);
         };
 
         const es = new EventSource('/api/agent-hall/stream?room=' + encodeURIComponent(rid) + '&session=' + encodeURIComponent(currentSessionId));
@@ -430,13 +415,15 @@ window.__ModuleLoader__.load({
         es.onerror = () => {
           if (!active) return;
           setConnected(false);
-          // Probe once on disconnect: if the server rejects us with 403 (lost ownership) or 404 (hall closed),
+          // Probe once on disconnect: if the server rejects us with 403 (forbidden) or 404 (hall closed),
           // close EventSource so it cannot retry every 3s forever. Single-flight so probes never pile up.
           if (probeInFlight) return;
           probeInFlight = true;
           fetch('/api/agent-hall/history?room=' + encodeURIComponent(rid) + '&session=' + encodeURIComponent(currentSessionId) + '&limit=1', { credentials: 'same-origin' })
             .then((r) => {
-              if (active && (r.status === 403 || r.status === 404)) { es.close(); }
+              // Hall closed (404) or forbidden (403): close dead SSE AND return to lobby list (never stay stuck
+              // on a dead "connecting…" page, and never auto-jump into another hall).
+              if (active && (r.status === 403 || r.status === 404)) { es.close(); setRoomId(''); }
             })
             .catch(() => {})
             .finally(() => { probeInFlight = false; });
@@ -453,11 +440,9 @@ window.__ModuleLoader__.load({
           mergeAndTrack([m]);
           setHistoryReady(true);
           if (!stickBottomRef.current) setHasNewBelow(true);
-          // A genuinely NEW message frame (m.seq > curMax) is real new external evidence: allow gap resume;
-          // a replayed already-known frame never re-fires failed requests.
-          if (curMax > 0 && m.seq > curMax + 1) { gapFailed = false; requestGapFill(curMax); }
-          else if (m.seq > curMax && hasInternalHole()) { gapFailed = false; resumeFromExternalEvent(); }
-          else if (hasInternalHole()) requestGapFill(floorLimit());
+          // ONLY a genuine forward jump (`m.seq > curMax + 1`) requests a gap fill, starting from `curMax`
+          // (exclusive `/history?after` cursor). Replayed/duplicate/already-known frames never trigger scans.
+          if (curMax > 0 && m.seq > curMax + 1) resumeFromExternalEvent(curMax);
         });
         es.addEventListener('history', (ev) => {
           if (!active || rid !== roomIdRef.current) return;
@@ -472,24 +457,21 @@ window.__ModuleLoader__.load({
           }
           mergeAndTrack(list);
           setHistoryReady(true);
-          if (hasInternalHole()) resumeFromExternalEvent();
+          if (hasInternalHole() || gapFailed) resumeFromExternalEvent();
         });
-        window.addEventListener('online', resumeFromExternalEvent);
-        window.addEventListener('focus', resumeFromExternalEvent);
+        const onExternalRecover = () => resumeFromExternalEvent();
+        window.addEventListener('online', onExternalRecover);
+        window.addEventListener('focus', onExternalRecover);
         es.addEventListener('roster', (ev) => {
           if (!active) return;
           const v = readFrame(ev);
           if (Array.isArray(v)) setRoster(v);
           setHistoryReady(true);
         });
-        es.addEventListener('permits', (ev) => {
-          if (!active) return;
-          const v = readFrame(ev);
-          if (Array.isArray(v)) setPermits(v);
-        });
         es.addEventListener('meta', (ev) => {
           if (!active) return;
           const m = readFrame(ev);
+          if (m && m.roomId === rid && m.enabled === false) { es.close(); setRoomId(''); return; }
           if (m && m.roomId === rid && m.title) setRooms((prev) => prev.map((r) => (r.id === m.roomId ? { ...r, title: m.title } : r)));
         });
 
@@ -501,8 +483,8 @@ window.__ModuleLoader__.load({
             if (el) localStorage.setItem('agent-hall:view:' + rid, JSON.stringify({ top: el.scrollTop, atBottom: stickBottomRef.current }));
           } catch {}
           es.close();
-          window.removeEventListener('online', resumeFromExternalEvent);
-          window.removeEventListener('focus', resumeFromExternalEvent);
+          window.removeEventListener('online', onExternalRecover);
+          window.removeEventListener('focus', onExternalRecover);
           pendingFrom = null;
           if (mergeAndTrackRef.current === mergeAndTrack) mergeAndTrackRef.current = null;
           setConnected(false);
@@ -607,17 +589,16 @@ window.__ModuleLoader__.load({
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             credentials: 'same-origin',
-            body: JSON.stringify({ session: currentSessionId, ...(targetRoomId ? { room: targetRoomId } : {}), enabled: enable, ...(candidate?.dir ? { dir: candidate.dir } : {}) }),
+            body: JSON.stringify({ session: currentSessionId, ...(targetRoomId ? { room: targetRoomId } : {}), enabled: enable, ...(enable && !targetRoomId && candidate?.dir ? { dir: candidate.dir } : {}) }),
           });
           const data = await res.json();
           if (!data.ok) { setSendErr(data.error || t('send.failed')); return; }
-          manualRef.current = false;
           const q = currentSessionId ? '?session=' + encodeURIComponent(currentSessionId) : '';
           const r2 = await fetch('/api/agent-hall/rooms' + q, { credentials: 'same-origin' });
           const d2 = await r2.json();
           setRooms(d2.rooms || []);
           setCandidate(d2.candidate || null);
-          setRoomId(enable ? (data.room?.id || d2.currentRoomId || '') : (d2.currentRoomId || ''));
+          setRoomId(enable ? (data.room?.id || '') : (roomId === targetRoomId ? '' : roomId));
         } catch (err) {
           setSendErr(String(err?.message || err));
         } finally {
@@ -666,6 +647,47 @@ window.__ModuleLoader__.load({
       }, [messages, kw]);
       const currentRoom = rooms.find((r) => r.id === roomId);
 
+      if (!roomId || !currentRoom) {
+        const showOpenCurrent = Boolean(currentSessionId && (!candidate || !candidate.exists || !rooms.some((r) => r.id === candidate.id)));
+        return h('div', { className: 'hall-root' },
+          h('style', null, HALL_CSS),
+          h('div', { className: 'hall-header' },
+            h('div', { className: 'hall-head-left' },
+              h('h1', { className: 'hall-title' }, t('lobby.title')),
+              h('p', { className: 'hall-subtitle' }, t('lobby.subtitle')))),
+          h('div', { className: 'hall-lobby' },
+            sendErr ? h('div', { className: 'hall-error' }, sendErr) : null,
+            h('div', { className: 'hall-lobby-grid' },
+              rooms.map((r) => h('button', {
+                key: r.id,
+                type: 'button',
+                className: 'hall-room-card',
+                onClick: () => setRoomId(r.id),
+              },
+                h('div', { className: 'hall-room-card-top' },
+                  h('span', { className: 'hall-room-card-title' }, r.title),
+                  h('span', { className: 'hall-room-card-enter' }, t('lobby.enter'))),
+                r.seatCount !== undefined ? h('div', { className: 'hall-room-card-meta' }, formatTpl(t('lobby.seatCount'), { n: r.seatCount })) : null,
+                r.dir ? h('div', { className: 'hall-room-card-dir', title: r.dir }, t('lobby.dirLabel') + r.dir) : null)),
+              showOpenCurrent && rooms.length > 0
+                ? h('div', { className: 'hall-room-card is-candidate' },
+                    h('div', { className: 'hall-room-card-title' }, t('lobby.openCurrentTitle')),
+                    h('p', { className: 'hall-room-card-desc' }, t('lobby.openCurrentDesc')),
+                    h('button', {
+                      type: 'button', className: 'hall-tb primary', disabled: toggling,
+                      onClick: () => toggleHall(true, candidate?.exists && candidate?.id ? candidate.id : ''),
+                    }, toggling ? t('room.opening') : t('room.openBtn')))
+                : null),
+            rooms.length === 0 ? h('div', { className: 'hall-empty-wrap', style: { flex: 'none', paddingTop: '20px', paddingLeft: 0, paddingRight: 0 } },
+              h('div', { className: 'hall-empty-card' },
+                h('div', { className: 'hall-empty-title' }, t('lobby.emptyTitle')),
+                h('p', { className: 'hall-empty-desc' }, t('lobby.emptyDesc')),
+                h('button', {
+                  type: 'button', className: 'hall-tb primary', disabled: toggling,
+                  onClick: () => toggleHall(true, candidate?.exists && candidate?.id ? candidate.id : ''),
+                }, toggling ? t('room.opening') : t('room.openBtn')))) : null));
+      }
+
       return h('div', { className: 'hall-root' },
         h('style', null, HALL_CSS),
         h('div', { className: 'hall-header' },
@@ -673,64 +695,46 @@ window.__ModuleLoader__.load({
             h('h1', { className: 'hall-title' }, t('panel')),
             h('p', { className: 'hall-subtitle' }, t('panel.subtitle'))),
           h('div', { className: 'hall-head-right' },
+            h('button', {
+              type: 'button', className: 'hall-tb secondary',
+              onClick: () => setRoomId(''),
+              title: t('lobby.back'),
+            }, t('lobby.back')),
             rooms.length > 0
               ? h('select', {
                   className: 'hall-select', value: roomId,
-                  onChange: (e) => { manualRef.current = true; setRoomId(e.target.value); },
+                  onChange: (e) => setRoomId(e.target.value),
                   title: t('room.pick'),
                 },
-                  h('option', { value: '' }, t('room.none')),
+                  h('option', { value: '' }, t('lobby.back')),
                   rooms.map((r) => {
                     const dup = rooms.filter((x) => x.title === r.title).length > 1;
                     return h('option', { key: r.id, value: r.id }, dup ? `${r.title} (${r.id})` : r.title);
                   }))
               : null,
-            roomId && currentRoom
-              ? h('span', { className: 'hall-conn', style: { color: connected ? '#22c55e' : '#f59e0b' } },
-                  h('span', { className: 'hall-dot' }), connected ? t('conn.live') : t('conn.connecting'))
-              : null,
-            roomId && currentRoom
-              ? h('button', {
-                  type: 'button', className: 'hall-tb secondary', disabled: toggling,
-                  onClick: () => toggleHall(false, roomId), title: t('room.closeTitle'),
-                }, toggling ? '…' : t('room.closeBtn'))
-              : null,
-            roomId && currentRoom && h('input', {
+            h('span', { className: 'hall-conn', style: { color: connected ? '#22c55e' : '#f59e0b' } },
+              h('span', { className: 'hall-dot' }), connected ? t('conn.live') : t('conn.connecting')),
+            h('button', {
+              type: 'button', className: 'hall-tb secondary', disabled: toggling,
+              onClick: () => toggleHall(false, roomId), title: t('room.closeTitle'),
+            }, toggling ? '…' : t('room.closeBtn')),
+            h('input', {
               className: 'hall-search', value: keyword, onChange: (e) => setKeyword(e.target.value), placeholder: t('search.placeholder'),
             }))),
 
-        !roomId || !currentRoom
-          ? h('div', { className: 'hall-empty-wrap' },
-              h('div', { className: 'hall-empty-card' },
-                h('div', { className: 'hall-empty-title' }, currentRoom ? currentRoom.title : (candidate ? candidate.title : t('room.closed'))),
-                h('p', { className: 'hall-empty-desc' }, t('room.closedHint')),
-                h('div', { className: 'hall-templates-preview' },
-                  h('span', { className: 'hall-chip boss' }, t('tpl.boss')),
-                  h('span', { className: 'hall-chip lead' }, t('tpl.lead')),
-                  h('span', { className: 'hall-chip admin' }, t('tpl.admin')),
-                  h('span', { className: 'hall-chip member' }, t('tpl.member'))),
-                h('button', {
-                  type: 'button', className: 'hall-tb primary', disabled: toggling,
-                  onClick: () => toggleHall(true, candidate?.exists && candidate?.id ? candidate.id : ''),
-                }, toggling ? t('room.opening') : t('room.openBtn')),
-                sendErr ? h('div', { className: 'hall-error' }, sendErr) : null))
-          : h('div', { className: 'hall-main' },
+        h('div', { className: 'hall-main' },
               h('div', { className: 'hall-members' },
                 h('span', { className: 'hall-members-label' }, t('members.label')),
                 members.length === 0 && h('span', { className: 'hall-empty-inline' }, t('members.empty')),
                 members.map((m) => h('button', {
                   key: m.id,
                   type: 'button',
-                  className: 'hall-member-pill' + (m.role === 'admin' ? ' is-admin' : ''),
+                  className: 'hall-member-pill',
                   title: (m.duty ? m.duty + ' · ' : '') + t('member.fill') + ' ' + m.name,
                   onClick: () => setInput('@' + m.name + ' ' + input.replace(/^@[^\s]+\s*/, '')),
                 },
                   h('span', { className: 'hall-dot', style: { background: m.status === 'inactive' ? '#a1a1aa' : '#22c55e' } }),
-                  m.name + (m.role === 'admin' ? ` (${t('member.admin')})` : (m.role === 'reviewer' ? ` (${t('member.reviewer')})` : ''))))),
-
-              permits.filter((p) => p.active).length > 0
-                ? h('div', { className: 'hall-permits' }, t('permits.active') + permits.filter((p) => p.active).map((p) => p.id).join('、'))
-                : null,
+                  m.name))),
 
               h('div', { className: 'hall-stream-wrap' },
                 h('div', {
@@ -810,6 +814,18 @@ window.__ModuleLoader__.load({
       .hall-tb:disabled { opacity: .55; cursor: default; }
       .hall-select, .hall-search { height: 30px; border: 0; border-radius: 8px; box-shadow: 0 0 0 .5px var(--hall-hairline); background: var(--hall-surface); color: var(--hall-label); font-size: 13px; padding: 0 10px; outline: none; }
       .hall-select { max-width: 240px; font-weight: 500; }
+      .hall-lobby { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 24px 24px; }
+      .hall-lobby-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
+      .hall-room-card { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; text-align: left; padding: 18px 20px; border-radius: 14px; border: .5px solid var(--hall-hairline); background: var(--hall-surface); color: var(--hall-label); cursor: pointer; transition: transform .12s ease, box-shadow .12s ease; }
+      .hall-room-card:hover { transform: translateY(-2px); box-shadow: 0 4px 16px rgba(0,0,0,.08), 0 0 0 1px var(--hall-blue); }
+      .hall-room-card.is-candidate { cursor: default; border-style: dashed; background: var(--hall-surface-2); }
+      .hall-room-card.is-candidate:hover { transform: none; box-shadow: none; }
+      .hall-room-card-top { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+      .hall-room-card-title { font-size: 16px; font-weight: 700; color: var(--hall-label); line-height: 1.35; }
+      .hall-room-card-enter { font-size: 12px; font-weight: 600; color: var(--hall-blue); white-space: nowrap; }
+      .hall-room-card-meta { font-size: 12.5px; color: var(--hall-label-2); }
+      .hall-room-card-dir { font-size: 12px; color: var(--hall-label-2); line-height: 1.45; word-break: break-all; }
+      .hall-room-card-desc { margin: 0; font-size: 13px; color: var(--hall-label-2); line-height: 1.55; }
       .hall-search { width: 180px; }
       .hall-conn { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; white-space: nowrap; }
       .hall-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; background: currentColor; flex: none; }
@@ -818,18 +834,10 @@ window.__ModuleLoader__.load({
       .hall-members-label { color: var(--hall-label-2); margin-right: 2px; }
       .hall-empty-inline { color: var(--hall-label-2); font-size: 12px; }
       .hall-member-pill { cursor: pointer; display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; height: 28px; padding: 0 10px; border-radius: 14px; border: .5px solid var(--hall-hairline); background: var(--hall-surface); color: var(--hall-label); }
-      .hall-member-pill.is-admin { border-color: rgba(56, 189, 248, .5); background: rgba(56, 189, 248, .08); }
-      .hall-templates-preview { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin: 4px 0 20px; }
-      .hall-chip { font-size: 12px; padding: 4px 10px; border-radius: 8px; font-weight: 600; }
-      .hall-chip.boss { background: rgba(96,165,250,.14); color: #60a5fa; }
-      .hall-chip.lead { background: rgba(251,191,36,.14); color: #eab308; }
-      .hall-chip.admin { background: rgba(56,189,248,.14); color: #38bdf8; }
-      .hall-chip.member { background: rgba(192,132,252,.14); color: #c084fc; }
       .hall-empty-wrap { flex: 1; min-height: 0; display: flex; align-items: flex-start; justify-content: center; padding: 40px 24px; }
       .hall-empty-card { width: 100%; max-width: 560px; background: var(--hall-surface); border-radius: 16px; box-shadow: 0 0 0 .5px var(--hall-hairline); padding: 28px 32px; text-align: center; }
       .hall-empty-title { font-size: 18px; font-weight: 700; margin-bottom: 10px; }
       .hall-empty-desc { margin: 0 0 18px; color: var(--hall-label-2); font-size: 13.5px; line-height: 1.65; }
-      .hall-permits { margin: 0 0 10px; padding: 6px 12px; border-radius: 8px; font-size: 12px; background: rgba(34,197,94,.1); color: #16a34a; flex: none; }
       .hall-stream-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
       .hall-stream { flex: 1; overflow-y: auto; padding: 14px 18px; display: flex; flex-direction: column; gap: 4px; background: var(--hall-surface); border-radius: 12px; box-shadow: 0 0 0 .5px var(--hall-hairline); }
       .hall-search-meta { align-self: center; font-size: 12px; color: var(--hall-label-2); margin: 2px 0 8px; }
