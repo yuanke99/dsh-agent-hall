@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Discussion Hall",
+    "description": "Opt-in team collaboration hall: zero intrusion for unopened projects; four permission templates (boss, leader, admin for coordination/inspection only, member) with strict root-session ownership; durable queue delivery and gap-free SSE sync; reviewer permits and write scopes."
+  }
+}
